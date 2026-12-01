@@ -1,21 +1,21 @@
-import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.5';
+import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.6';
 import {
   listBooks, listTextIds, readText, saveBook, addBook, putBook, deleteBook,
   saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows, publishDownloadedBook,
-} from './storage.mjs?v=1.0.5';
+} from './storage.mjs?v=1.0.6';
 import {
   TtsController, EDGE_VOICES, SLEEP_OPTIONS,
   testTtsEndpoint, resolveApiEndpoint, loadLastListened, saveLastListened,
-} from './tts.mjs?v=1.0.5';
+} from './tts.mjs?v=1.0.6';
 import {
   generateSyncKey, validateSyncKey, loadSyncKey, saveSyncKey, loadLastSyncTime,
   markLocalDeleted, clearLocalDeleted, checkCloudStatus, pushBookMeta,
   uploadBookFull, recoverBookFromCloud, syncAllBooks, scheduleMetaSync, flushMetaSync,
   exportLibraryBackup, importLibraryBackup,
-} from './sync.mjs?v=1.0.5';
-import { setupDownload, openUpdateForBook, isDownloadBusy } from './download.mjs?v=1.0.5';
+} from './sync.mjs?v=1.0.6';
+import { setupDownload, openUpdateForBook, isDownloadBusy } from './download.mjs?v=1.0.6';
 
-const APP_VERSION = '1.0.5';
+const APP_VERSION = '1.0.6';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');
@@ -92,40 +92,26 @@ function formatTimeAgo(ts) {
 function renderResumeCard() {
   const card = $('resumeListenCard');
   const saved = loadLastListened();
-  const latestCloudBook = books
-    .filter(b => b.ttsProgress?.offset != null)
-    .sort((a, b) => (b.ttsProgress.updatedAt || 0) - (a.ttsProgress.updatedAt || 0))[0] || null;
+  const latestCloudBook = books.reduce((latest, book) => {
+    if (book.ttsProgress?.offset == null) return latest;
+    return !latest || (book.ttsProgress.updatedAt || 0) > (latest.ttsProgress.updatedAt || 0)
+      ? book : latest;
+  }, null);
   const savedBook = saved ? books.find(b => b.id === saved.bookId) : null;
   // 始终以最新听书时间戳为准（确保云端同步下来的更新进度能立即接管续听卡片）
-  let targetBook = latestCloudBook;
-  if (savedBook && (!latestCloudBook || (saved.updatedAt || 0) > (latestCloudBook.ttsProgress?.updatedAt || 0))) {
-    targetBook = savedBook;
-  }
+  const useSaved = savedBook && (!latestCloudBook || (saved.updatedAt || 0) > (latestCloudBook.ttsProgress.updatedAt || 0));
+  const targetBook = useSaved ? savedBook : latestCloudBook;
   if (!targetBook) {
     card.hidden = true;
     card.replaceChildren();
     $('shelfResume').hidden = $('resumeReadCard').hidden;
     return;
   }
-  const prog = (targetBook.ttsProgress?.updatedAt || 0) >= (saved?.updatedAt || 0)
-    ? targetBook.ttsProgress
-    : (saved || targetBook.ttsProgress);
+  const prog = useSaved ? saved : targetBook.ttsProgress;
   const percent = prog?.percent ?? progressAt(prog?.offset ?? targetBook.position, targetBook.length, targetBook.finished);
-  const tone = books.indexOf(targetBook) % 6;
-
-  const cover = element('div', Array.from(targetBook.title)[0] || '书', 'resume-cover');
-  cover.dataset.tone = String(tone < 0 ? 0 : tone);
-  const info = element('div', null, 'resume-info');
-  const ago = formatTimeAgo(prog?.updatedAt);
   const chapterText = prog?.chapterTitle ? `${prog.chapterTitle} · ` : '';
-  info.append(
-    element('span', `听书断点${ago ? ` · ${ago}` : ''}`, 'resume-label'),
-    element('strong', targetBook.title, 'resume-title'),
-    element('span', `${chapterText}听到 ${percent}%`, 'resume-meta'),
-  );
-  const btn = button(null, () => openBookAndListen(targetBook), 'resume-btn');
-  btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="vertical-align:-1px;margin-right:4px"><path d="M7.5 4.8a1.5 1.5 0 0 1 2.25-1.3l11.2 6.5a1.5 1.5 0 0 1 0 2.6l-11.2 6.5a1.5 1.5 0 0 1-2.25-1.3V4.8z"/></svg>继续听';
-  card.replaceChildren(cover, info, btn);
+  renderResumeContents(card, targetBook, '上次听书', `${chapterText}听到 ${percent}%`, percent,
+    '继续听', () => openBookAndListen(targetBook, prog));
   card.hidden = false;
   $('shelfResume').hidden = false;
 }
@@ -142,12 +128,87 @@ function renderReadingResume() {
     return;
   }
   const percent = progressAt(latest.position, latest.length);
-  const cover = element('div', Array.from(latest.title)[0] || '书', 'resume-cover');
-  cover.dataset.tone = getBookTone(latest.id);
+  renderResumeContents(card, latest, '上次阅读', `读到 ${percent}%`, percent, '继续读', () => openBook(latest));
+}
+
+function renderResumeContents(card, book, label, detail, percent, actionLabel, open) {
+  const cover = shelfMonogram(book, 'resume-cover');
   const info = element('div', null, 'resume-info');
-  info.append(element('span', '阅读断点', 'resume-label'), element('strong', latest.title, 'resume-title'),
-    element('span', `读到 ${percent}%`, 'resume-meta'));
-  card.replaceChildren(cover, info, button('继续读', () => openBook(latest), 'resume-btn'));
+  info.append(element('span', label, 'resume-label'), element('strong', book.title, 'resume-title'),
+    element('span', detail, 'resume-meta'), shelfProgressBar(percent));
+  card.replaceChildren(cover, info, button(actionLabel, open, 'resume-btn'));
+}
+
+function shelfCoverTone(id) {
+  let hash = 0;
+  for (const character of String(id)) hash = (Math.imul(hash, 31) + character.codePointAt(0)) >>> 0;
+  return String(hash % 6);
+}
+
+function shelfMonogram(book, className) {
+  const cover = element('span', Array.from(book.title)[0] || '书', className);
+  cover.dataset.shelfTone = shelfCoverTone(book.id);
+  cover.setAttribute('aria-hidden', 'true');
+  return cover;
+}
+
+function shelfProgressBar(percent) {
+  const bar = element('span', null, 'book-mini-bar');
+  const fill = element('span');
+  fill.style.width = `${percent}%`;
+  bar.append(fill);
+  bar.setAttribute('aria-hidden', 'true');
+  return bar;
+}
+
+function shelfBookProgress(book) {
+  const reading = progressAt(book.position, book.length, book.finished);
+  if (book.finished) return { percent: 100, label: '已读完' };
+  if (book.ttsProgress) {
+    const percent = book.ttsProgress.percent ?? reading;
+    return { percent, label: `听到 ${percent}%`, listening: true };
+  }
+  return { percent: reading, label: reading > 0 ? `读到 ${reading}%` : '未读' };
+}
+
+function shelfBookMenu(book, className) {
+  const more = button('⋯', () => bookActions(book), className);
+  more.setAttribute('aria-label', `${book.title}的管理选项`);
+  return more;
+}
+
+function shelfBookCard(book) {
+  const card = element('div', null, 'book-card');
+  const open = button(null, () => openBook(book), 'book-card-open');
+  const cover = element('span', null, 'book-cover-3d');
+  cover.dataset.shelfTone = shelfCoverTone(book.id);
+  cover.append(element('span', book.title, 'book-cover-title'));
+  if (book.author) cover.append(element('span', book.author, 'book-cover-author'));
+  open.append(cover);
+
+  const progress = shelfBookProgress(book);
+  const footer = element('div', null, `book-card-footer${progress.listening ? ' is-audio' : ''}`);
+  const status = element('div', null, 'book-card-status');
+  status.append(element('span', progress.label, 'book-card-meta'), shelfProgressBar(progress.percent));
+  footer.append(status, shelfBookMenu(book, 'book-card-more'));
+  card.append(open, footer);
+  return card;
+}
+
+function shelfBookRow(book) {
+  const row = element('div', null, 'book-row');
+  const open = button(null, () => openBook(book), 'book-open');
+  const info = element('span', null, 'book-details');
+  const progress = shelfBookProgress(book);
+  const chapter = progress.listening ? book.ttsProgress.chapterTitle : '';
+  const meta = [book.author, chapter, progress.label].filter(Boolean).join(' · ');
+  if (progress.listening) info.classList.add('is-audio');
+  info.append(element('strong', book.title), element('small', meta), shelfProgressBar(progress.percent));
+  open.append(shelfMonogram(book, 'book-cover'), info);
+  row.append(open);
+  if (book.ttsProgress) row.append(button('续听', () => openBookAndListen(book), 'row-listen-btn'));
+  row.append(shelfBookMenu(book, 'icon-button'));
+  return row;
 }
 
 function renderShelf() {
@@ -155,11 +216,24 @@ function renderShelf() {
     - Math.max(a.lastRead || 0, a.ttsProgress?.updatedAt || 0, a.created || 0));
 
   $('shelfCount').textContent = `${books.length} 本`;
-  $('viewToggle').textContent = shelfView === 'grid' ? '列表' : '宫格';
-  $('viewToggle').setAttribute('aria-label', shelfView === 'grid' ? '切换到列表视图' : '切换到宫格视图');
   $('shelfTools').hidden = books.length === 0;
+  $('empty').hidden = books.length > 0;
   renderReadingResume();
   renderResumeCard();
+  renderShelfBooks();
+}
+
+function renderShelfBooks() {
+  const nextView = shelfView === 'grid' ? 'list' : 'grid';
+  const viewLabel = nextView === 'list' ? '列表' : '封面';
+  $('viewToggleLabel').textContent = viewLabel;
+  $('viewToggle').setAttribute('aria-label', `切换到${viewLabel}视图`);
+  for (const icon of $('viewToggle').querySelectorAll('[data-shelf-view-icon]')) {
+    icon.toggleAttribute('hidden', icon.dataset.shelfViewIcon !== nextView);
+  }
+  for (const filter of $('shelfFilter').querySelectorAll('button')) {
+    filter.setAttribute('aria-pressed', String(filter.dataset.filter === shelfFilter));
+  }
 
   const query = shelfQuery.trim().toLowerCase();
   const filtered = books.filter(book => {
@@ -174,79 +248,19 @@ function renderShelf() {
   list.dataset.view = shelfView;
 
   if (books.length && !filtered.length) {
-    list.replaceChildren(element('p', '没有符合条件的书籍。', 'shelf-empty-filter'));
-  } else if (shelfView === 'grid') {
-    const cards = filtered.map(book => {
-      const card = element('div', null, 'book-card');
-      const open = button(null, () => openBook(book), 'book-card-open');
-      const hasAudio = Boolean(book.ttsProgress);
-      const readPct = progressAt(book.position, book.length, book.finished);
-      const displayPct = hasAudio ? (book.ttsProgress.percent ?? readPct) : readPct;
-
-      const cover = element('div', null, 'book-cover-3d');
-      cover.dataset.tone = getBookTone(book.id);
-      cover.setAttribute('aria-hidden', 'true');
-      cover.append(element('span', book.title, 'book-cover-title'));
-      if (book.author) cover.append(element('span', book.author, 'book-cover-author'));
-      const name = element('span', book.title, 'book-card-name');
-      const bar = element('span', null, 'book-mini-bar');
-      const fill = element('span');
-      fill.style.width = `${book.finished ? 100 : displayPct}%`;
-      bar.append(fill);
-
-      const metaText = book.finished
-        ? '已读完'
-        : hasAudio
-          ? `听到 ${displayPct}%`
-          : readPct > 0 ? `读到 ${readPct}%` : '未读';
-      const meta = element('span', metaText, `book-card-meta${hasAudio && !book.finished ? ' is-audio' : ''}`);
-      open.append(cover, name, bar, meta);
-
-      const more = button('⋯', event => {
-        event.stopPropagation();
-        bookActions(book);
-      }, 'book-card-more');
-      more.setAttribute('aria-label', `${book.title}的管理选项`);
-      card.append(open, more);
-      return card;
-    });
-
-    list.replaceChildren(...cards);
-  } else {
-    list.replaceChildren(...filtered.map(book => {
-      const row = element('div', null, 'book-row');
-      const open = button(null, () => openBook(book), 'book-open');
-      const cover = element('span', Array.from(book.title)[0] || '书', 'book-cover');
-      cover.dataset.tone = getBookTone(book.id);
-      cover.setAttribute('aria-hidden', 'true');
-      const info = element('span', null, 'book-details');
-      const hasAudio = Boolean(book.ttsProgress);
-      const readPct = progressAt(book.position, book.length, book.finished);
-      const metaText = book.finished
-        ? '已读完'
-        : hasAudio
-          ? `🎧 ${book.ttsProgress.chapterTitle ? `${book.ttsProgress.chapterTitle} · ` : ''}听到 ${book.ttsProgress.percent ?? readPct}%`
-          : `读到 ${readPct}%`;
-      const meta = element('small', metaText, hasAudio && !book.finished ? 'is-audio' : '');
-      const bar = element('span', null, 'book-mini-bar');
-      const fill = element('span');
-      fill.style.width = `${book.finished ? 100 : hasAudio ? (book.ttsProgress.percent ?? readPct) : readPct}%`;
-      bar.append(fill);
-      info.append(element('strong', book.title), meta, bar);
-      open.append(cover, info);
-
-      const children = [open];
-      if (hasAudio) {
-        children.push(button('🎧 续听', () => openBookAndListen(book), 'row-listen-btn'));
-      }
-      const actions = button('⋯', () => bookActions(book), 'icon-button');
-      actions.setAttribute('aria-label', `${book.title}的管理选项`);
-      children.push(actions);
-      row.append(...children);
-      return row;
+    const empty = element('div', null, 'shelf-empty-filter');
+    const message = element('p', '没有符合条件的小说');
+    message.setAttribute('role', 'status');
+    empty.append(message, button('清除筛选', () => {
+      shelfQuery = $('shelfSearch').value = '';
+      shelfFilter = 'all';
+      renderShelfBooks();
+      $('shelfFilter').querySelector('[data-filter="all"]').focus();
     }));
+    list.replaceChildren(empty);
+  } else {
+    list.replaceChildren(...filtered.map(shelfView === 'grid' ? shelfBookCard : shelfBookRow));
   }
-  $('empty').hidden = books.length > 0;
 }
 
 function openDialog(title, ...content) {
@@ -443,7 +457,7 @@ function closeReader() {
 }
 
 function setThemeColor() {
-  const color = active ? getComputedStyle(document.body).getPropertyValue('--paper').trim() : '#f6f5ef';
+  const color = active ? getComputedStyle(document.body).getPropertyValue('--paper').trim() : '#faf7f2';
   document.querySelector('meta[name="theme-color"]').content = color;
 }
 
@@ -1166,9 +1180,9 @@ $('sampleBtn').onclick = async event => {
 $('backShelf').onclick = closeReader;
 $('hideMenu').onclick = () => setMenu(false);
 $('menuToggle').onclick = () => setMenu($('readerMenus').hidden);
-async function openBookAndListen(book) {
-  const resumeOffset = book.ttsProgress?.offset ?? book.position ?? 0;
-  const resumeTime = book.ttsProgress?.audioTime ?? 0;
+async function openBookAndListen(book, progress = book.ttsProgress) {
+  const resumeOffset = progress?.offset ?? book.position ?? 0;
+  const resumeTime = progress?.audioTime ?? 0;
   if (active && active.book.id !== book.id) closeReader();
   if (!active) await openBook(book);
   if (!active || active.book.id !== book.id) return;
@@ -1179,19 +1193,16 @@ async function openBookAndListen(book) {
 $('viewToggle').onclick = () => {
   shelfView = shelfView === 'grid' ? 'list' : 'grid';
   try { localStorage.setItem(SHELF_VIEW_KEY, shelfView); } catch {}
-  renderShelf();
+  renderShelfBooks();
 };
 $('shelfSearch').oninput = event => {
   shelfQuery = event.target.value;
-  renderShelf();
+  renderShelfBooks();
 };
 for (const btn of $('shelfFilter').querySelectorAll('button')) {
   btn.onclick = () => {
     shelfFilter = btn.dataset.filter;
-    for (const item of $('shelfFilter').querySelectorAll('button')) {
-      item.setAttribute('aria-pressed', String(item === btn));
-    }
-    renderShelf();
+    renderShelfBooks();
   };
 }
 

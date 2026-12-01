@@ -1,6 +1,6 @@
 # 苹果小说
 
-导入或下载 TXT 小说，在手机和电脑上阅读、听书。当前版本为 `1.0.5`。
+导入或下载 TXT 小说，在手机和电脑上阅读、听书。当前版本为 `1.0.6`。
 
 [正式站](https://yeding.dpdns.org/) · [备用域名](https://yeding-reader.pages.dev/) · [更新记录](./CHANGELOG.md)
 

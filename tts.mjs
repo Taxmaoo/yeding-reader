@@ -1616,8 +1616,8 @@ export class TtsController {
         artist: this.bookTitle || '苹果小说',
         album: '苹果小说',
         artwork: [
-          { src: new URL('./icon-192.png?v=1.0.5', location.href).href, sizes: '192x192', type: 'image/png' },
-          { src: new URL('./icon-512.png?v=1.0.5', location.href).href, sizes: '512x512', type: 'image/png' },
+          { src: new URL('./icon-192.png?v=1.0.6', location.href).href, sizes: '192x192', type: 'image/png' },
+          { src: new URL('./icon-512.png?v=1.0.6', location.href).href, sizes: '512x512', type: 'image/png' },
         ],
       });
       navigator.mediaSession.playbackState = this.playing ? 'playing' : 'paused';

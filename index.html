@@ -3,30 +3,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#f6f5ef">
+  <meta name="theme-color" content="#faf7f2">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="苹果小说">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>苹果小说</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=1.0.5">
-  <link rel="icon" href="./icon-192.png?v=1.0.5">
-  <link rel="apple-touch-icon" href="./apple-touch-icon.png?v=1.0.5">
-  <link rel="stylesheet" href="./styles.css?v=1.0.5">
-  <script type="module" src="./app.mjs?v=1.0.5"></script>
+  <link rel="manifest" href="./manifest.webmanifest?v=1.0.6">
+  <link rel="icon" href="./icon-192.png?v=1.0.6">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png?v=1.0.6">
+  <link rel="stylesheet" href="./styles.css?v=1.0.6">
+  <script type="module" src="./app.mjs?v=1.0.6"></script>
 </head>
 <body>
   <div id="library" class="library">
-    <header class="brand">
-      <div class="brand-left">
-        <img src="./icon-192.png?v=1.0.5" alt="" width="38" height="38">
-        <div class="brand-title">
+    <header class="shelf-header">
+      <div class="brand">
+        <div class="brand-left">
+          <img src="./icon-192.png?v=1.0.6" alt="" width="36" height="36">
           <strong>苹果小说</strong>
         </div>
-      </div>
-      <div class="brand-actions">
-        <button id="cloudSyncBtn" class="pill-btn cloud-sync-btn" type="button" aria-label="私人云书库与备份"><span class="sync-dot" aria-hidden="true"></span><span id="cloudSyncLabel">云备份</span></button>
-        <input id="fileInput" type="file" accept=".txt,text/plain" hidden>
-        <input id="backupInput" type="file" accept=".gz,.json,application/gzip,application/json" hidden>
+        <div class="brand-actions">
+          <button id="downloadTasksBtn" class="shelf-utility shelf-tasks" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4" width="14" height="16" rx="2"/><path d="M9 9h6m-6 4h6m-6 4h3"/></svg><span>下载任务</span><span id="shelfTaskCount" class="task-count" hidden></span></button>
+          <button id="cloudSyncBtn" class="shelf-utility cloud-sync-btn" type="button" aria-label="私人云书库与备份"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10a4 4 0 0 0 .6-7.95 6 6 0 0 0-11.4 1.6A3.2 3.2 0 0 0 7 18Z"/></svg><span id="cloudSyncLabel">云备份</span><span class="sync-dot" aria-hidden="true"></span></button>
+          <input id="fileInput" type="file" accept=".txt,text/plain" hidden>
+          <input id="backupInput" type="file" accept=".gz,.json,application/gzip,application/json" hidden>
+        </div>
       </div>
     </header>
     <main class="shelf">
@@ -35,10 +36,9 @@
           <h1 id="shelfTitle">我的书架</h1>
           <span id="shelfCount" class="shelf-count"></span>
         </div>
-        <div class="shelf-actions" aria-label="添加和下载">
-          <button id="importBtn" class="shelf-action shelf-import" type="button"><span aria-hidden="true">＋</span>导入 TXT</button>
-          <button id="downloadBtn" class="shelf-action dl-trigger dl-add-card dl-add-btn" type="button"><span aria-hidden="true">↓</span>下载小说</button>
-          <button id="downloadTasksBtn" class="shelf-action shelf-tasks" type="button">下载任务<span id="shelfTaskCount" class="task-count" hidden></span></button>
+        <div class="shelf-actions" role="group" aria-label="添加小说">
+          <button id="importBtn" class="shelf-action" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>导入 TXT</button>
+          <button id="downloadBtn" class="shelf-action dl-trigger dl-add-card dl-add-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></svg>下载小说</button>
         </div>
       </section>
 
@@ -48,23 +48,28 @@
       </div>
 
       <div id="shelfTools" class="shelf-tools" hidden>
+        <label class="shelf-search-field">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></svg>
+          <input id="shelfSearch" class="shelf-search" type="search" placeholder="搜书名或作者" aria-label="搜书名或作者" autocomplete="off">
+        </label>
         <div id="shelfFilter" class="shelf-filter" role="group" aria-label="书架筛选">
           <button type="button" data-filter="all" aria-pressed="true">全部</button>
           <button type="button" data-filter="reading" aria-pressed="false">在读</button>
           <button type="button" data-filter="listened" aria-pressed="false">听过</button>
           <button type="button" data-filter="finished" aria-pressed="false">已读完</button>
         </div>
-        <div class="shelf-tools-end">
-          <input id="shelfSearch" class="shelf-search" type="search" placeholder="搜索书架" aria-label="搜索书架">
-          <button id="viewToggle" class="pill-btn" type="button" aria-label="切换书架视图">列表</button>
-        </div>
+        <button id="viewToggle" class="shelf-view" type="button" aria-label="切换到列表视图">
+          <svg data-shelf-view-icon="list" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M9 6h10M9 12h10M9 18h10M5 6h.01M5 12h.01M5 18h.01"/></svg>
+          <svg data-shelf-view-icon="grid" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" aria-hidden="true" hidden><rect x="4.5" y="4.5" width="6" height="6" rx="1"/><rect x="13.5" y="4.5" width="6" height="6" rx="1"/><rect x="4.5" y="13.5" width="6" height="6" rx="1"/><rect x="13.5" y="13.5" width="6" height="6" rx="1"/></svg>
+          <span id="viewToggleLabel">列表</span>
+        </button>
       </div>
 
       <div id="bookList" class="book-list" data-view="grid"></div>
 
-      <section id="empty" class="empty">
+      <section id="empty" class="empty" aria-labelledby="emptyTitle" hidden>
         <div class="sample-cover" aria-hidden="true"><span>山里的<br>邮局</span></div>
-        <div><h2>书架还是空的</h2><p>导入本机小说、从番茄下载，或先读一篇样章。</p><button id="sampleBtn" type="button">阅读《山里的邮局》 <span aria-hidden="true">→</span></button></div>
+        <div><h2 id="emptyTitle">书架还空着</h2><p>从一篇短篇开始，试试阅读和听书。</p><button id="sampleBtn" type="button">试读《山里的邮局》 <span aria-hidden="true">→</span></button></div>
       </section>
       <p id="offlineStatus" class="storage-note" role="status" hidden></p>
     </main>
