@@ -1,21 +1,21 @@
-import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.3';
+import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.4';
 import {
   listBooks, listTextIds, readText, saveBook, addBook, putBook, deleteBook,
-  saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows,
-} from './storage.mjs?v=1.0.3';
+  saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows, publishDownloadedBook,
+} from './storage.mjs?v=1.0.4';
 import {
   TtsController, EDGE_VOICES, SLEEP_OPTIONS,
   testTtsEndpoint, resolveApiEndpoint, loadLastListened, saveLastListened,
-} from './tts.mjs?v=1.0.3';
+} from './tts.mjs?v=1.0.4';
 import {
   generateSyncKey, validateSyncKey, loadSyncKey, saveSyncKey, loadLastSyncTime,
   markLocalDeleted, clearLocalDeleted, checkCloudStatus, pushBookMeta,
   uploadBookFull, recoverBookFromCloud, syncAllBooks, scheduleMetaSync, flushMetaSync,
   exportLibraryBackup, importLibraryBackup,
-} from './sync.mjs?v=1.0.3';
-import { setupDownload, openUpdateForBook } from './download.mjs?v=1.0.3';
+} from './sync.mjs?v=1.0.4';
+import { setupDownload, openUpdateForBook, isDownloadBusy } from './download.mjs?v=1.0.4';
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');
@@ -32,6 +32,7 @@ let touch;
 let lastSwipe = 0;
 let shelfScroll = 0;
 const shelfTextWrites = new Map();
+let updateReloadQueued = false;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -1084,6 +1085,11 @@ $('importBtn').onclick = () => $('fileInput').click();
 // 番茄小说下载：服务端取正文，这里只负责把结果落进本机书架。
 setupDownload({
   findBookByRemote: remoteId => books.find(b => b.remoteId === remoteId) || null,
+  loadBookByRemote: async remoteId => (await listBooks()).find(book => book.remoteId === remoteId) || null,
+  onRemoteBookSaved: async () => {
+    books = await listBooks();
+    renderShelf();
+  },
   onShow: () => {
     shelfScroll = window.scrollY;
     $('library').hidden = true;
@@ -1098,9 +1104,8 @@ setupDownload({
   readDownloadRows,
   saveDownloadRows,
   clearDownloadRows,
-  upsertBook: async ({ title, author, remoteId, text, dl }) => {
-    const existing = books.find(b => b.remoteId === remoteId) || null;
-    const book = existing ? { ...existing } : makeBook(
+  upsertBook: async ({ title, author, remoteId, text, dl, taskId, previousBook }) => {
+    let book = previousBook ? { ...previousBook } : makeBook(
       globalThis.crypto?.randomUUID?.() ?? `book-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       String(title || '未命名小说').trim(),
       text,
@@ -1113,12 +1118,12 @@ setupDownload({
     delete book.textHash;
     book.length = text.length;
     if (book.position > text.length) book.position = text.length;
-    const writing = addBook(book, text);
+    const writing = publishDownloadedBook(book, text, taskId, previousBook);
     shelfTextWrites.set(book.id, writing);
     try {
-      await writing;
+      book = await writing;
       clearLocalDeleted(book.id);
-      if (existing) books = books.map(item => item.id === book.id ? book : item);
+      if (books.some(item => item.id === book.id)) books = books.map(item => item.id === book.id ? book : item);
       else books.push(book);
     } finally {
       shelfTextWrites.delete(book.id);
@@ -2104,8 +2109,8 @@ function versionRow() {
       const remote = /^const VERSION = '(v?\d+(?:\.\d+)*)';/m.exec(await res.text())?.[1];
       if (!remote) throw new Error('无法识别版本');
       if (remote !== APP_VERSION) {
-        label.textContent = `发现新版本 ${remote}，正在刷新…`;
-        setTimeout(() => location.reload(), 600);
+        const deferred = reloadWhenIdle();
+        label.textContent = deferred ? `新版本 ${remote} 已就绪，任务结束后刷新。` : `发现新版本 ${remote}，正在刷新…`;
         return;
       }
       label.textContent = `当前版本 ${APP_VERSION}（已是最新）`;
@@ -2167,6 +2172,20 @@ try {
 
 const offlineStatus = $('offlineStatus');
 offlineStatus.hidden = false;
+
+function reloadWhenIdle() {
+  const blocked = () => Boolean(document.hidden || tts.active || active || isDownloadBusy() || shelfTextWrites.size);
+  const deferred = blocked();
+  if (updateReloadQueued) return deferred;
+  updateReloadQueued = true;
+  const check = () => {
+    if (blocked()) setTimeout(check, 700);
+    else location.reload();
+  };
+  setTimeout(check, 600);
+  return deferred;
+}
+
 if ('serviceWorker' in navigator && window.isSecureContext) {
   const workers = navigator.serviceWorker;
   const unavailable = () => {
@@ -2181,15 +2200,9 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
       check();
     }
     const hadController = Boolean(workers.controller);
-    let reloading = false;
     workers.addEventListener('controllerchange', () => {
-      if (!hadController || reloading) return;
-      if (tts.active || active) {
-        toast('新版本已就绪，听完/退出阅读后刷新即可生效');
-        return;
-      }
-      reloading = true;
-      location.reload();
+      if (!hadController) return;
+      if (reloadWhenIdle()) toast('新版本已就绪，等阅读、听书或下载结束后刷新。');
     });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) reg.update().catch(() => {});

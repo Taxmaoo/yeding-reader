@@ -23,17 +23,18 @@ const HEADING = /^(?:第\s*[零〇○一二三四五六七八九十百千万亿�
 const BOILERPLATE = /^(版权(信息|声明)?页?|目录|免责声明|作者的话|关于本书)$/;
 
 let hooks = {
-  upsertBook: null, readText: null, findBookByRemote: null, openBook: null, toast: null,
+  upsertBook: null, readText: null, findBookByRemote: null, loadBookByRemote: null, openBook: null, toast: null,
   readDownloadRows: null, saveDownloadRows: null, clearDownloadRows: null,
 };
-let busy = false;
-let activeRunCancel = null;
-let currentTaskId = null;
+let activeTask = null;
 let notifyTasks = () => {};
 
 // ---------- 下载任务队列（本地持久化） ----------
 const TASKS_KEY = 'yeding-dl-tasks-v1';
 const TASK_KEEP = 20;
+const TASKS_LOCK = 'yeding-download-task-list';
+const QUEUE_LOCK = 'yeding-download-queue';
+const LIVE_STATUSES = new Set(['running', 'pausing']);
 
 function loadTasks() {
   try {
@@ -46,71 +47,95 @@ function loadTasks() {
 }
 
 function saveTasks(list) {
-  try {
-    localStorage.setItem(TASKS_KEY, JSON.stringify(list.slice(0, TASK_KEEP)));
-  } catch {}
+  let completed = 0;
+  const kept = list.filter(task => taskGroup(task) !== 'completed' || completed++ < TASK_KEEP);
+  localStorage.setItem(TASKS_KEY, JSON.stringify(kept));
   notifyTasks();
 }
 
-function updateTask(id, patch) {
-  const list = loadTasks();
-  const task = list.find(item => item.id === id);
-  if (!task) return null;
-  Object.assign(task, patch, { updatedAt: Date.now() });
-  saveTasks(list);
-  return task;
-}
-
-function removeTask(id) {
-  saveTasks(loadTasks().filter(item => item.id !== id));
-  hooks.clearDownloadRows?.(id).catch(() => {});
-}
-
-/** 同一本书只保留一个任务，避免队列里堆一地重复项。 */
-function createTask({ remoteId, title, mode, pace, replace = false, limit = 0 }) {
-  const running = loadTasks().find(item => item.remoteId === remoteId
-    && ['queued', 'running', 'pausing'].includes(item.status));
-  if (running) return running;
-  const prior = loadTasks();
-  const list = prior.filter(item => item.remoteId !== remoteId);
-  for (const item of prior) {
-    if (item.remoteId === remoteId && item.replace) hooks.clearDownloadRows?.(item.id).catch(() => {});
-  }
-  const task = {
-    id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    remoteId,
-    title: title || `书籍 ${remoteId}`,
-    mode, // fresh | update | replace
-    pace: pace || 'normal',
-    replace: Boolean(replace),
-    limit: Number(limit) || 0,
-    status: 'queued',
-    done: 0,
-    total: 0,
-    added: 0,
-    message: '等待开始',
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
+function editTasks(edit) {
+  const apply = () => {
+    const list = loadTasks();
+    const result = edit(list);
+    if (result !== undefined) saveTasks(list);
+    return result;
   };
-  list.unshift(task);
-  saveTasks(list);
-  return task;
+  const locks = globalThis.navigator?.locks;
+  return locks ? locks.request(TASKS_LOCK, apply) : Promise.resolve().then(apply);
 }
 
-// 页面一刷新，之前标记为「下载中」的任务其实已经不在跑了，统一归位成「已暂停」
-function normalizeTasksOnLoad() {
-  const list = loadTasks();
-  let changed = false;
-  for (const task of list) {
-    if (task.status === 'running' || task.status === 'pausing' || task.status === 'queued') {
-      task.status = 'paused';
-      task.message = '页面已关闭，已暂停（点继续接着下）';
-      changed = true;
-    }
-  }
-  if (changed) saveTasks(list);
+function updateTask(id, patch) {
+  return editTasks(list => {
+    const task = list.find(item => item.id === id);
+    if (!task) return;
+    const update = typeof patch === 'function' ? patch(task) : patch;
+    if (update) return Object.assign(task, update, { updatedAt: Date.now() });
+  });
 }
-normalizeTasksOnLoad();
+
+async function removeTask(id) {
+  try {
+    const removed = await editTasks(list => {
+      const index = list.findIndex(item => item.id === id && taskGroup(item) !== 'active');
+      if (index >= 0) return list.splice(index, 1)[0];
+    });
+    if (removed) await hooks.clearDownloadRows(removed.id);
+  } catch {
+    hooks.toast?.('删除任务或草稿失败，请检查本机存储。');
+  }
+}
+
+/** 同一下载目标沿用任务 ID，让已经落盘的章节可继续使用。 */
+async function createTask({ remoteId, title, mode, pace, replace = false, limit = 0 }) {
+  const result = await editTasks(list => {
+    const index = list.findIndex(task => task.remoteId === remoteId);
+    const prior = list[index];
+    if (prior && taskGroup(prior) === 'active') return { task: prior };
+    const now = Date.now();
+    const reusable = prior && prior.mode === mode && Boolean(prior.replace) === Boolean(replace);
+    const task = {
+      id: reusable ? prior.id : `t-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      remoteId,
+      title: title || `书籍 ${remoteId}`,
+      mode,
+      pace: pace || 'normal',
+      replace: Boolean(replace),
+      limit: Number(limit) || 0,
+      status: 'queued',
+      done: reusable ? prior.done : 0,
+      total: reusable ? prior.total : 0,
+      added: 0,
+      message: '等待开始',
+      createdAt: reusable ? prior.createdAt : now,
+      updatedAt: now,
+    };
+    if (prior) list.splice(index, 1);
+    list.unshift(task);
+    return { task, obsolete: reusable ? null : prior };
+  });
+  if (result.obsolete) await hooks.clearDownloadRows?.(result.obsolete.id).catch(() => {});
+  return result.task;
+}
+
+// 只有取到队列锁后，才知道已标记运行的旧任务失去了执行页。
+function recoverInterruptedTasks() {
+  return editTasks(list => {
+    let recovered = 0;
+    for (const task of list) {
+      if (!LIVE_STATUSES.has(task.status)) continue;
+      task.status = task.stopReason === 'stop' ? 'stopped' : 'paused';
+      task.message = '上次下载已中断，已保存的章节可继续使用。';
+      delete task.stopReason;
+      task.updatedAt = Date.now();
+      recovered++;
+    }
+    return recovered || undefined;
+  });
+}
+
+export function isDownloadBusy() {
+  return Boolean(activeTask);
+}
 
 function pendingCount() {
   return loadTasks().filter(task => taskGroup(task) !== 'completed').length;
@@ -201,7 +226,28 @@ async function api(path, options = {}) {
   return data;
 }
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function waitForNextBatch(ms, signal) {
+  if (!ms || signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
+
+async function fetchDownload(path, options) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    return await api(path, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function statusLine(text, tone = '') {
   return element('p', text, `dl-status${tone ? ` ${tone}` : ''}`);
@@ -272,7 +318,8 @@ function taskRow(task) {
     message.textContent = next.message || '';
     message.hidden = !next.message;
 
-    const nextActionState = `${next.status}:${next.missing || 0}`;
+    const canOpen = group === 'completed' && Boolean(hooks.findBookByRemote?.(next.remoteId));
+    const nextActionState = `${next.status}:${next.missing || 0}:${canOpen}`;
     if (actionState === nextActionState) return;
     actionState = nextActionState;
     const controls = [];
@@ -282,7 +329,7 @@ function taskRow(task) {
       controls.push(button(`补齐 ${next.missing} 章`, () => resumeTask(next.id), 'primary'));
     } else if (group === 'attention') {
       controls.push(button(next.status === 'error' ? '重试' : '继续下载', () => resumeTask(next.id), 'primary'));
-    } else if (group === 'completed' && hooks.findBookByRemote?.(next.remoteId)) {
+    } else if (canOpen) {
       controls.push(button('开始阅读', () => {
         const book = hooks.findBookByRemote(next.remoteId);
         if (!book) return;
@@ -462,9 +509,14 @@ async function openBookPanel(bookId, seed = null) {
   else openFreshPanel({ bookId, catalog, seed });
 }
 
-function enqueueDownload(options) {
+async function enqueueDownload(options) {
   writeSetting(PACE_KEY, options.pace);
-  createTask(options);
+  try {
+    await createTask(options);
+  } catch {
+    hooks.toast?.('下载任务无法保存，请检查本机存储。');
+    return;
+  }
   taskFilter = 'all';
   openTasksPanel();
   return pumpQueue();
@@ -585,347 +637,295 @@ function patchEntry(text, manifest, index, block, ok) {
   return next;
 }
 
-async function runDownload({
-  bookId, catalog, existing, textBefore, title, author, chapters, retryFailed, pace, replacement, task, already,
-}) {
-  if (busy) return;
-  busy = true;
-  let cancelled = false;
-  let status = 'done';
-  let stopReason = '';
-  const requestStop = reason => {
-    cancelled = true;
-    if (reason && !stopReason) stopReason = reason;
-  };
-  const indexOf = new Map(catalog.chapters.map((chapter, index) => [chapter.id, index]));
-  activeRunCancel = requestStop;
-  currentTaskId = task.id;
+function isSavedChapter(row) {
+  return row && ((row.ok && typeof row.text === 'string' && row.text.length > 0) || BOILERPLATE.test(String(row.title || '').trim()));
+}
 
-  const rows = [];
+async function runDownload({ catalog, existing, textBefore, target, planned, draft, retryFailed, pace, task, run, already }) {
+  const { remoteId: bookId, id: taskId, replace } = task;
+  const title = catalog.title || task.title;
+  const indexOf = new Map(catalog.chapters.map((chapter, index) => [chapter.id, index]));
+  const rows = new Map(draft);
+  const retryIds = new Set(retryFailed.map(entry => entry.id));
+  const chapters = target.filter(chapter => planned.has(String(chapter.id)) && !draft.has(chapter.id) && !retryIds.has(chapter.id));
   let delay = pace.delay;
   const startedAt = Date.now();
-  const saveReplacementRows = async page => {
-    if (!replacement) return;
-    const complete = page.filter(row => row && replacement.ids.has(row.id)
-      && ((row.ok && row.text) || BOILERPLATE.test(String(row.title || '').trim())));
-    if (!complete.length) return;
-    await hooks.saveDownloadRows(task.id, complete);
-    for (const row of complete) replacement.rows.set(row.id, row);
-  };
-
-  const requestPage = async (slice, fresh) => {
-    const data = await api('chapters', {
-      method: 'POST',
-      body: JSON.stringify({ book: bookId, fresh: fresh ? 1 : 0, items: slice.map(chapter => chapter.id) }),
-    });
-    return data.chapters;
-  };
-
-  const total = chapters.length + retryFailed.length;
+  const pendingCount = chapters.length + retryFailed.length;
   let done = 0;
+
+  async function requestPage(slice, fresh = false) {
+    syncTaskStop();
+    if (run.signal.aborted) return false;
+    const requested = new Map(slice.map(chapter => [String(chapter.id), chapter]));
+    let page;
+    try {
+      const data = await fetchDownload('chapters', {
+        method: 'POST',
+        body: JSON.stringify({ book: bookId, fresh: fresh ? 1 : 0, items: slice.map(chapter => chapter.id) }),
+      });
+      page = Array.isArray(data.chapters) ? data.chapters : [];
+    } catch {
+      page = [];
+    }
+    const complete = new Map();
+    for (const row of page) {
+      const chapter = requested.get(String(row?.id));
+      if (!chapter || draft.has(chapter.id)) continue;
+      const result = { ...row, id: chapter.id, title: chapter.title || row.title };
+      if (isSavedChapter(result)) complete.set(chapter.id, result);
+    }
+    if (complete.size) await hooks.saveDownloadRows(taskId, [...complete.values()]);
+    for (const { id, title } of slice) {
+      if (complete.has(id)) draft.set(id, complete.get(id));
+      if (draft.has(id)) rows.set(id, draft.get(id));
+      else if (!rows.has(id)) rows.set(id, { id, title, ok: false, text: '' });
+    }
+    if (complete.size) await tick();
+    return slice.every(chapter => draft.has(chapter.id));
+  }
+
   const tick = extra => {
     const elapsed = (Date.now() - startedAt) / 1000;
-    const eta = done > 0 ? Math.round(elapsed / done * (total - done) / 60) : 0;
-    const ready = replacement ? replacement.rows.size : already + rows.filter(row => row.ok || BOILERPLATE.test(row.title || '')).length;
-    const message = cancelled ? '正在保存已取章节…' : [extra, eta > 0 ? `预计还需 ${eta} 分钟` : ''].filter(Boolean).join(' · ');
-    updateTask(task.id, { done: ready, message });
+    const eta = done ? Math.round(elapsed / done * (pendingCount - done) / 60) : 0;
+    return updateTask(taskId, current => ({
+      done: already + draft.size,
+      message: current.status === 'pausing' ? '正在保存已取章节…'
+        : [extra, eta > 0 ? `预计还需 ${eta} 分钟` : ''].filter(Boolean).join(' · '),
+    }));
   };
 
-  try {
-    // ① 补上次失败的章（单独取，便于就地替换）
-    for (const entry of retryFailed) {
-      if (cancelled) break;
-      try {
-        const [row] = await requestPage([{ id: entry.id, title: entry.title }], false);
-        rows.push(row || { id: entry.id, ok: false, reason: 'network', title: entry.title, text: '' });
-      } catch {
-        rows.push({ id: entry.id, ok: false, reason: 'network', title: entry.title, text: '' });
-      }
-      done += 1;
-      tick('正在补齐缺章');
-      await sleep(Math.min(delay, 500));
-    }
-
-    // ② 取新增章节：按 id 累积结果，只补失败的，任何一轮都不会覆盖已取到的章
-    let pageNo = 0;
-    let lastRotatePage = -99;
-    for (let i = 0; i < chapters.length; i += BATCH) {
-      if (cancelled) break;
-      const slice = chapters.slice(i, i + BATCH);
-      const got = new Map();
-      pageNo += 1;
-
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        if (cancelled) break;
-        const pending = slice.filter(chapter => {
-          const row = got.get(chapter.id);
-          return !row || !row.ok;
-        });
-        if (!pending.length) break;
-
-        // 只有连续两轮都拿不全、且距上次换设备足够久，才换身份，避免频繁注册新设备
-        const wantFresh = attempt >= 2 && pageNo - lastRotatePage >= 10;
-        if (wantFresh) {
-          lastRotatePage = pageNo;
-        }
-
-        let page = [];
-        try {
-          page = await requestPage(pending, wantFresh);
-        } catch {
-          page = [];
-        }
-        for (const row of page) {
-          if (!row) continue;
-          const prev = got.get(row.id);
-          if (!prev || (!prev.ok && row.ok)) got.set(row.id, row);
-        }
-
-        const stillBad = slice.some(chapter => {
-          const row = got.get(chapter.id);
-          return !row || !row.ok;
-        });
-        if (!stillBad) break;
-        if (attempt === 0) await sleep(900);
-        else {
-          delay = Math.min(2500, Math.round(delay * 1.6));
-          await sleep(Math.max(1500, delay));
-        }
-      }
-
-      // 兜底：缺的章补占位行，宁可标注「未获取」也不会静默丢章
-      const ordered = slice.map(chapter => got.get(chapter.id) || {
-        id: chapter.id, title: chapter.title, ok: false, reason: 'network', text: '',
-      });
-      rows.push(...ordered);
-      await saveReplacementRows(ordered);
-      done += slice.length;
-      tick();
-      if (i + BATCH < chapters.length) await sleep(delay);
-      if (pace.cooldownEvery && done % pace.cooldownEvery < BATCH) await sleep(pace.cooldown);
-    }
-
-    // ②½ 补漏：跑完后对仍失败的章做多轮延时重试，风控窗口通常几秒到几十秒
-    if (!cancelled && rows.some(row => !row.ok)) {
-      const waits = [2000, 5000, 12000, 25000];
-      for (let round = 0; round < waits.length && !cancelled; round += 1) {
-        const failed = rows.filter(row => !row.ok);
-        if (!failed.length) break;
-        updateTask(task.id, { message: `正在重试 ${failed.length} 个缺章，稍候…` });
-        await sleep(waits[round]);
-        for (let i = 0; i < failed.length; i += BATCH) {
-          if (cancelled) break;
-          const slice = failed.slice(i, i + BATCH);
-          let page = [];
-          try {
-            // 第 2 轮起换设备身份，绕开单设备的风控窗口
-            page = await requestPage(slice.map(row => ({ id: row.id, title: row.title })), round >= 1);
-          } catch {
-            page = [];
-          }
-          for (const row of page) {
-            if (!row?.ok) continue;
-            const index = rows.findIndex(item => item.id === row.id);
-            if (index >= 0) rows[index] = row;
-          }
-          await saveReplacementRows(page);
-          await sleep(Math.max(600, Math.round(delay / 2)));
-        }
-        if (!rows.some(row => !row.ok)) break;
-      }
-      tick('重试结束');
-    }
-
-    if (replacement) {
-      const missing = replacement.ids.size - replacement.rows.size;
-      if (cancelled || missing) {
-        updateTask(task.id, { missing, message: '已保存重下进度，原正文保留。' });
-        return;
-      }
-      rows.splice(0, rows.length, ...replacement.chapters.map(chapter => replacement.rows.get(chapter.id)));
-    } else if (total === 0) {
-      updateTask(task.id, { missing: 0, message: '这本书已经是最新。' });
-      return;
-    }
-    if (!rows.length) {
-      updateTask(task.id, { message: cancelled ? '已保留现有下载进度。' : '没有取到任何章节，请稍后重试。' });
-      return;
-    }
-
-    // ③ 组装：替换模式重排全书，否则在原文后面追加 + 就地补旧章
-    updateTask(task.id, { message: '正在保存到书架…' });
-    const byId = new Map(rows.map(row => [row.id, row]));
-    const manifest = replacement ? [] : (existing?.dl?.manifest || []).map(entry => ({ ...entry }));
-    let text = textBefore;
-
-    let patched = 0;
-    for (let i = 0; i < manifest.length; i += 1) {
-      const entry = manifest[i];
-      if (entry.ok !== false) continue;
-      const row = byId.get(entry.id);
-      if (!row?.ok || !row.text) continue;
-      const index = indexOf.get(entry.id) ?? 0;
-      text = patchEntry(text, manifest, i, `${normalizeHeading(index, row.title || entry.title)}\n\n${row.text}`, true);
-      patched += 1;
-      byId.delete(entry.id);
-    }
-
-    const freshRows = rows.filter(row => byId.has(row.id) && row.id !== undefined && !manifest.some(entry => entry.id === row.id));
-    const items = freshRows.map(row => {
-      const index = indexOf.get(row.id) ?? 0;
-      const heading = normalizeHeading(index, row.title);
-      const ok = Boolean(row.ok && row.text);
-      return { id: row.id, title: row.title || heading, block: `${heading}\n\n${ok ? row.text : MISSING_NOTE}`, ok };
-    }).filter(item => item.block);
-    const appended = appendEntries(text, items);
-    text = appended.text;
-    manifest.push(...appended.entries);
-    if (!text.trim()) throw new Error('没有取到可保存的正文');
-
-    const okCount = appended.entries.filter(entry => entry.ok && !entry.skipped).length;
-    const skippedCount = appended.entries.filter(entry => entry.skipped).length;
-    const stillMissing = manifest.filter(entry => entry.ok === false).length;
-    // 自检：写入条目数应当等于「本轮真正取到的章数」（模板章也算一条），暂停/停止时不报警
-    const expected = rows.length - patched;
-    const overflow = Math.max(0, expected - appended.entries.length);
-    await hooks.upsertBook({
-      title,
-      author: author || catalog.author,
-      remoteId: bookId,
-      text,
-      dl: {
-        remoteId: bookId,
-        manifest,
-        total: catalog.chapters.length,
-        updatedAt: Date.now(),
-      },
-    });
-    if (replacement) await hooks.clearDownloadRows(task.id).catch(() => {});
-    const message = [
-      replacement
-        ? '已用最新内容替换全书'
-        : (okCount || patched ? '已保存到书架' : '没有新增正文'),
-      task.mode === 'update' && okCount ? `新增 ${okCount} 章` : '',
-      patched ? `补回旧章 ${patched} 章` : '',
-      skippedCount ? `跳过模板章 ${skippedCount} 个` : '',
-      stillMissing ? `${stillMissing} 章仍失败（可再次继续下载）` : '',
-      overflow > 0 ? `⚠ ${overflow} 章未能写入（请再点一次继续下载）` : '',
-      cancelled ? (stopReason === 'pause' ? '（已暂停，进度已保存）' : '（已按停止保存）') : '',
-    ].filter(Boolean).join('，') + '。';
-    updateTask(task.id, { added: okCount, missing: stillMissing, message });
-  } catch (err) {
-    status = 'error';
-    updateTask(task.id, { message: err.message || '下载中断' });
-  } finally {
-    busy = false;
-    activeRunCancel = null;
-    currentTaskId = null;
-    if (status !== 'error' && cancelled) status = stopReason === 'pause' ? 'paused' : 'stopped';
-    updateTask(task.id, { status });
+  // 请求完成后先保存成功结果。即使刚收到暂停通知，也会写完已返回的这一批。
+  for (const entry of retryFailed) {
+    if (run.signal.aborted) break;
+    await requestPage([entry]);
+    done++;
+    await tick('正在补齐缺章');
+    await waitForNextBatch(Math.min(delay, 500), run.signal);
   }
+
+  let pageNo = 0;
+  let lastRotatePage = -99;
+  for (let i = 0; i < chapters.length && !run.signal.aborted; i += BATCH) {
+    const slice = chapters.slice(i, i + BATCH);
+    pageNo++;
+    for (let attempt = 0; attempt < 3 && !run.signal.aborted; attempt++) {
+      const pending = slice.filter(chapter => !draft.has(chapter.id));
+      if (!pending.length) break;
+      const wantFresh = attempt >= 2 && pageNo - lastRotatePage >= 10;
+      if (wantFresh) lastRotatePage = pageNo;
+      if (await requestPage(pending, wantFresh)) break;
+      if (attempt > 0) delay = Math.min(2500, Math.round(delay * 1.6));
+      await waitForNextBatch(attempt === 0 ? 900 : Math.max(1500, delay), run.signal);
+    }
+    done += slice.length;
+    await tick();
+    if (i + BATCH < chapters.length) await waitForNextBatch(delay, run.signal);
+    if (pace.cooldownEvery && done % pace.cooldownEvery < BATCH) await waitForNextBatch(pace.cooldown, run.signal);
+  }
+
+  const waits = [2000, 5000, 12000, 25000];
+  for (let round = 0; round < waits.length && !run.signal.aborted; round++) {
+    const failed = [...rows.values()].filter(row => !draft.has(row.id));
+    if (!failed.length) break;
+    await tick(`正在重试 ${failed.length} 个缺章，稍候…`);
+    await waitForNextBatch(waits[round], run.signal);
+    for (let i = 0; i < failed.length && !run.signal.aborted; i += BATCH) {
+      await requestPage(failed.slice(i, i + BATCH), round >= 1);
+      await waitForNextBatch(Math.max(600, Math.round(delay / 2)), run.signal);
+    }
+    await tick();
+  }
+
+  if (replace && (run.signal.aborted || draft.size < target.length)) {
+    return { missing: target.length - draft.size, message: '已保存重下进度，原正文保留。' };
+  }
+  if (!planned.size) {
+    await hooks.clearDownloadRows(taskId);
+    return { missing: 0, message: '这本书已经是最新。' };
+  }
+  if (!rows.size) return { message: '已保留当前下载进度。' };
+
+  await updateTask(taskId, { message: '正在保存到书架…' });
+  const manifest = replace ? [] : (existing?.dl?.manifest || []).map(entry => ({ ...entry }));
+  let text = textBefore;
+  let patched = 0;
+  for (let i = 0; i < manifest.length; i++) {
+    const entry = manifest[i];
+    if (entry.ok !== false) continue;
+    const row = draft.get(entry.id);
+    if (!row?.ok || !row.text) continue;
+    const index = indexOf.get(entry.id) ?? 0;
+    text = patchEntry(text, manifest, i, `${normalizeHeading(index, row.title || entry.title)}\n\n${row.text}`, true);
+    patched++;
+  }
+
+  const existingIds = new Set(manifest.map(entry => entry.id));
+  // 恢复草稿可能先看到一批中的后几章。按目录顺序补位置，避免清单跳章。
+  let end = target.length;
+  while (end > 0 && !rows.has(target[end - 1].id)) end--;
+  const items = target.slice(0, end).filter(chapter => !existingIds.has(chapter.id)).map(chapter => {
+    const row = rows.get(chapter.id) || chapter;
+    const heading = normalizeHeading(indexOf.get(chapter.id), row.title);
+    const ok = Boolean(row.ok && row.text);
+    return { id: row.id, title: row.title || heading, block: `${heading}\n\n${ok ? row.text : MISSING_NOTE}`, ok };
+  });
+  const appended = appendEntries(text, items);
+  text = appended.text;
+  manifest.push(...appended.entries);
+  if (!text.trim()) throw new Error('没有取到可保存的正文');
+
+  const okCount = appended.entries.filter(entry => entry.ok && !entry.skipped).length;
+  const skippedCount = appended.entries.filter(entry => entry.skipped).length;
+  const stillMissing = manifest.filter(entry => entry.ok === false).length;
+  const saved = await hooks.upsertBook({
+    title,
+    author: catalog.author,
+    remoteId: bookId,
+    text,
+    taskId,
+    previousBook: existing,
+    dl: { remoteId: bookId, manifest, total: catalog.chapters.length, updatedAt: Date.now() },
+  });
+  const message = [
+    replace ? '已用最新内容替换全书' : (okCount || patched ? '已保存到书架' : '没有新增正文'),
+    task.mode === 'update' && okCount ? `新增 ${okCount} 章` : '',
+    patched ? `补回旧章 ${patched} 章` : '',
+    skippedCount ? `跳过模板章 ${skippedCount} 个` : '',
+    stillMissing ? `${stillMissing} 章仍失败（可再次继续下载）` : '',
+    run.signal.aborted ? '已保存当前进度' : '',
+  ].filter(Boolean).join('，') + '。';
+  return { added: okCount, missing: stillMissing, message, savedAt: saved?.dl?.updatedAt || Date.now() };
 }
 
 // ---------- 任务执行 ----------
 async function startTask(task) {
-  updateTask(task.id, { status: 'running', message: '正在读取目录…' });
+  const running = await updateTask(task.id, current => current.status === 'queued' && ({
+    status: 'running', stopReason: null, message: '正在读取目录…',
+  }));
+  if (!running) return;
+  const changes = new AbortController();
+  const run = { id: task.id, signal: changes.signal, stop: reason => changes.abort(reason) };
+  activeTask = run;
+  let result = {};
   try {
-    const { book: catalog } = await api(`book?id=${encodeURIComponent(task.remoteId)}`);
+    syncTaskStop();
+    if (run.signal.aborted) return;
+    const { book: catalog } = await fetchDownload(`book?id=${encodeURIComponent(task.remoteId)}`);
     if (!catalog?.chapters?.length) throw new Error('目录为空，请稍后重试');
-    const existing = hooks.findBookByRemote?.(task.remoteId) || null;
+    const existing = await hooks.loadBookByRemote(task.remoteId);
     const manifest = existing?.dl?.manifest || [];
     const limit = task.replace || task.mode === 'update' ? MAX_CHAPTERS : (task.limit || MAX_CHAPTERS);
     const target = catalog.chapters.slice(0, limit);
-    let replacement = null;
     let textBefore = '';
-    let have;
-    let retryFailed = [];
-    if (task.replace) {
-      const ids = new Set(target.map(chapter => chapter.id));
-      const rows = new Map((await hooks.readDownloadRows(task.id)).filter(row => ids.has(row.id)).map(row => [row.id, row]));
-      replacement = { chapters: target, ids, rows };
-      have = rows;
-    } else {
-      if (existing) {
-        if (!Array.isArray(existing.dl?.manifest) || countManifestDrift(manifest, catalog.chapters)) {
-          throw new Error('章节清单与当前目录不一致，请从书架重新下载整本。');
-        }
-        textBefore = await hooks.readText(existing.id);
-        if (typeof textBefore !== 'string' || !textBefore.trim() || manifest.some(entry => entry.end > textBefore.length)) {
-          throw new Error('本机正文缺失或不完整。请先从云备份恢复，或重新下载整本。');
-        }
+    if (!task.replace && existing) {
+      if (!Array.isArray(existing.dl?.manifest) || countManifestDrift(manifest, catalog.chapters)) {
+        throw new Error('章节清单与当前目录不一致，请从书架重新下载整本。');
       }
-      have = new Set(manifest.map(entry => entry.id));
-      retryFailed = manifest.filter(entry => entry.ok === false);
+      textBefore = await hooks.readText(existing.id);
+      if (typeof textBefore !== 'string' || !textBefore.trim() || manifest.some(entry => entry.end > textBefore.length)) {
+        throw new Error('本机正文缺失或不完整。请先从云备份恢复，或重新下载整本。');
+      }
     }
-    if (loadTasks().find(item => item.id === task.id)?.status !== 'running') return;
-    const chapters = target.filter(chapter => !have.has(chapter.id));
-    const retryIds = new Set(retryFailed.map(entry => entry.id));
-    const already = target.filter(chapter => have.has(chapter.id) && !retryIds.has(chapter.id)).length;
-    updateTask(task.id, { total: already + chapters.length + retryFailed.length, done: already, message: '' });
-    await runDownload({
-      bookId: task.remoteId,
-      catalog,
-      existing,
-      textBefore,
-      title: catalog.title || task.title,
-      author: catalog.author,
-      chapters,
-      retryFailed,
-      pace: PACE[task.pace] || PACE.normal,
-      replacement,
-      task,
-      already,
+    const present = new Set(task.replace ? [] : manifest.map(entry => entry.id));
+    const failed = task.replace ? [] : manifest.filter(entry => entry.ok === false);
+    const planned = new Map([...failed, ...target.filter(chapter => !present.has(chapter.id))].map(chapter => [String(chapter.id), chapter]));
+    const draft = new Map();
+    for (const row of await hooks.readDownloadRows(task.id)) {
+      const chapter = planned.get(String(row?.id));
+      if (!chapter) continue;
+      const saved = { ...row, id: chapter.id, title: chapter.title || row.title };
+      if (isSavedChapter(saved)) draft.set(chapter.id, saved);
+    }
+    const already = target.filter(chapter => present.has(chapter.id) && !planned.has(String(chapter.id))).length;
+    syncTaskStop();
+    if (run.signal.aborted) return;
+    await updateTask(task.id, { total: already + planned.size, done: already + draft.size, message: '' });
+    result = await runDownload({
+      catalog, existing, textBefore, target, planned, draft,
+      retryFailed: failed.filter(entry => !draft.has(entry.id)), pace: PACE[task.pace] || PACE.normal, task, run, already,
     });
   } catch (err) {
-    const message = err.message || '下载准备失败';
-    if (loadTasks().find(item => item.id === task.id)?.status === 'running') updateTask(task.id, { status: 'error', message });
+    result = { status: 'error', message: err.message || '下载失败，已落盘的章节可以继续使用。' };
+  } finally {
+    try {
+      await updateTask(task.id, current => {
+        const reason = current.stopReason || run.signal.reason;
+        const status = result.status || (reason === 'stop' ? 'stopped' : reason ? 'paused' : 'done');
+        return { message: reason ? '已保存当前进度。' : '', ...result, status, stopReason: null };
+      });
+    } finally {
+      activeTask = null;
+    }
   }
 }
 
-let pumping = false;
-async function pumpQueue() {
-  if (pumping) return;
-  pumping = true;
-  try {
+let pumping;
+let queueRequested = false;
+function pumpQueue() {
+  if (pumping) {
+    queueRequested = true;
+    return pumping;
+  }
+  const drain = async () => {
+    await recoverInterruptedTasks();
     for (;;) {
       const next = loadTasks().find(task => task.status === 'queued');
       if (!next) break;
       await startTask(next);
     }
-  } finally {
-    pumping = false;
-  }
+  };
+  const locks = globalThis.navigator?.locks;
+  pumping = (locks ? locks.request(QUEUE_LOCK, drain) : Promise.resolve().then(drain))
+    .catch(() => { hooks.toast?.('下载队列无法保存，请检查本机存储。'); })
+    .finally(() => {
+      pumping = null;
+      const pending = queueRequested;
+      queueRequested = false;
+      if (pending && loadTasks().some(task => task.status === 'queued')) void pumpQueue();
+    });
+  return pumping;
 }
 
 export function pauseTask(id) {
-  interruptTask(id, 'pause');
+  return interruptTask(id, 'pause');
 }
 
 function stopTask(id) {
   interruptTask(id, 'stop');
 }
 
-function interruptTask(id, reason) {
-  const task = loadTasks().find(item => item.id === id);
-  if (!task) return;
+function syncTaskStop() {
+  if (!activeTask || activeTask.signal.aborted) return;
+  const task = loadTasks().find(item => item.id === activeTask.id);
+  if (task?.status === 'pausing') activeTask.stop(task.stopReason || 'pause');
+}
+
+async function interruptTask(id, reason) {
   const isPause = reason === 'pause';
-  if (task.status === 'running' && currentTaskId === id) {
-    activeRunCancel?.(reason);
-    updateTask(id, { status: 'pausing', message: isPause ? '正在暂停…' : '正在停止…' });
-  } else {
-    updateTask(id, { status: isPause ? 'paused' : 'stopped', message: isPause ? '已暂停' : '已停止' });
+  try {
+    await updateTask(id, task => {
+      if (LIVE_STATUSES.has(task.status)) return {
+        status: 'pausing', stopReason: reason, message: isPause ? '正在暂停…' : '正在停止…',
+      };
+      if (task.status === 'queued') return {
+        status: isPause ? 'paused' : 'stopped', stopReason: null, message: isPause ? '已暂停' : '已停止',
+      };
+    });
+    syncTaskStop();
+  } catch {
+    hooks.toast?.('下载任务状态无法保存，请检查本机存储。');
   }
 }
 
 export async function resumeTask(id) {
-  const task = loadTasks().find(item => item.id === id);
-  if (!task) return;
-  updateTask(id, { status: 'queued', message: '等待继续' });
-  if (busy) {
-    hooks.toast?.('已加入队列，等当前任务结束后自动开始');
-    return;
+  try {
+    const task = await updateTask(id, current => taskGroup(current) !== 'active' && ({
+      status: 'queued', stopReason: null, message: '等待继续',
+    }));
+    if (task) await pumpQueue();
+  } catch {
+    hooks.toast?.('下载任务状态无法保存，请检查本机存储。');
   }
-  await pumpQueue();
 }
 
 // ---------- 对外入口 ----------
@@ -953,6 +953,21 @@ export function setupDownload(options = {}) {
     if (taskList?.box.isConnected) taskList.render();
   };
   notifyTasks();
+  globalThis.addEventListener?.('storage', event => {
+    if (event.key !== TASKS_KEY) return;
+    syncTaskStop();
+    notifyTasks();
+    const tasks = loadTasks();
+    if (tasks.some(task => task.status === 'queued')) void pumpQueue();
+    if (hooks.onRemoteBookSaved) {
+      let prior;
+      try { prior = JSON.parse(event.oldValue || '[]'); } catch { prior = []; }
+      if (tasks.some(task => task.savedAt && !prior?.some?.(old => old.id === task.id && old.savedAt === task.savedAt))) {
+        hooks.onRemoteBookSaved().then(notifyTasks).catch(() => {});
+      }
+    }
+  });
+  void pumpQueue();
   return openHome;
 }
 

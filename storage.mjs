@@ -114,12 +114,64 @@ export const saveDownloadRows = (id, rows) => transaction('texts', 'readwrite', 
 });
 export const clearDownloadRows = id => transaction('texts', 'readwrite', tx => tx.objectStore('texts').delete(downloadRange(id)));
 export const readText = id => transaction('texts', 'readonly', tx => tx.objectStore('texts').get(id));
-export const saveBook = book => transaction('books', 'readwrite', tx => tx.objectStore('books').put(book));
+
+function textRevision(book) {
+  return Math.max(Number(book?.textUpdatedAt) || 0, Number(book?.dl?.updatedAt) || 0);
+}
+
+export const saveBook = book => transaction('books', 'readwrite', tx => {
+  const store = tx.objectStore('books');
+  const request = store.get(book.id);
+  request.onsuccess = () => {
+    const current = request.result;
+    if (textRevision(current) <= textRevision(book)) {
+      store.put(book);
+      return;
+    }
+    // 读着旧正文的标签页只能更新进度等元数据，正文清单以已提交的版本为准。
+    const record = { ...book, length: current.length, dl: current.dl, textUpdatedAt: current.textUpdatedAt,
+      position: Math.min(book.position || 0, Math.max(0, current.length - 1)) };
+    if (current.textHash) record.textHash = current.textHash;
+    else delete record.textHash;
+    store.put(record);
+  };
+});
 export const addBook = (book, text) => transaction(['books', 'texts'], 'readwrite', tx => {
   tx.objectStore('books').put(book);
   tx.objectStore('texts').put(text, book.id);
 });
 export const putBook = addBook;
+
+export async function publishDownloadedBook(book, text, taskId, previous) {
+  let written;
+  await transaction(['books', 'texts'], 'readwrite', tx => {
+    written = null;
+    const books = tx.objectStore('books');
+    const texts = tx.objectStore('texts');
+    const request = books.get(book.id);
+    request.onsuccess = () => {
+      const current = request.result;
+      if (Boolean(current) !== Boolean(previous) || (current && (current.length !== previous.length
+          || textRevision(current) !== textRevision(previous)
+          || (current.textHash && previous.textHash && current.textHash !== previous.textHash)))) return;
+      const revision = Math.max(textRevision(book), textRevision(current) + 1);
+      written = {
+        ...book, ...(current || {}),
+        author: book.author || current?.author,
+        source: book.source, remoteId: book.remoteId, length: text.length,
+        position: Math.min(current?.position ?? book.position ?? 0, text.length),
+        dl: { ...book.dl, updatedAt: revision }, textUpdatedAt: revision,
+      };
+      delete written.textHash;
+      books.put(written);
+      texts.put(text, book.id);
+      texts.delete(downloadRange(taskId));
+    };
+  });
+  if (!written) throw new Error('书架里的正文已更新。请继续任务，已保存章节会保留。');
+  return written;
+}
+
 export const deleteBook = id => transaction(['books', 'texts'], 'readwrite', tx => {
   tx.objectStore('books').delete(id);
   tx.objectStore('texts').delete(id);

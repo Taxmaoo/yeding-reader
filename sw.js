@@ -2,19 +2,19 @@
 
 const SCOPE = new URL(self.registration.scope);
 // 发布静态资源的任何变更时递增版本号；不同部署目录互不清理缓存。
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const CACHE_PREFIX = `yeding-reader:${encodeURIComponent(SCOPE.href)}:`;
 const CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 const STATIC_URLS = new Set([
   './',
-  'styles.css?v=1.0.3',
-  'app.mjs?v=1.0.3',
-  'reader-core.mjs?v=1.0.3',
-  'storage.mjs?v=1.0.3',
-  'tts.mjs?v=1.0.3',
-  'sync.mjs?v=1.0.3',
-  'download.mjs?v=1.0.3',
-  'manifest.webmanifest?v=1.0.3',
+  'styles.css?v=1.0.4',
+  'app.mjs?v=1.0.4',
+  'reader-core.mjs?v=1.0.4',
+  'storage.mjs?v=1.0.4',
+  'tts.mjs?v=1.0.4',
+  'sync.mjs?v=1.0.4',
+  'download.mjs?v=1.0.4',
+  'manifest.webmanifest?v=1.0.4',
   'icon-192.png',
   'icon-512.png',
   'apple-touch-icon.png',
@@ -61,17 +61,20 @@ self.addEventListener('fetch', (event) => {
 
   // 在线优先获取最新版，离线时自动回退本地缓存
   event.respondWith((async () => {
+    let fresh;
     try {
-      const fresh = await fetch(request);
-      if (fresh && fresh.ok) {
+      fresh = await fetch(request);
+    } catch {}
+    if (fresh?.ok) {
+      try {
         const cache = await caches.open(CACHE_NAME);
-        cache.put(cacheKey, fresh.clone()).catch(() => {});
-      }
+        await cache.put(cacheKey, fresh.clone());
+      } catch {}
       return fresh;
-    } catch {
-      const cached = await caches.match(cacheKey, { cacheName: CACHE_NAME });
-      if (cached) return cached;
-      throw new Error('offline-and-uncached');
     }
+    if (fresh && fresh.status < 500) return fresh;
+    const cached = await caches.match(cacheKey, { cacheName: CACHE_NAME }).catch(() => null);
+    if (cached || fresh) return cached || fresh;
+    throw new Error('offline-and-uncached');
   })());
 });
