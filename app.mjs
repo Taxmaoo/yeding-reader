@@ -1,21 +1,21 @@
-import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.1';
+import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.2';
 import {
   listBooks, listTextIds, readText, saveBook, addBook, putBook, deleteBook,
   saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows,
-} from './storage.mjs?v=1.0.1';
+} from './storage.mjs?v=1.0.2';
 import {
   TtsController, EDGE_VOICES, SLEEP_OPTIONS,
   testTtsEndpoint, resolveApiEndpoint, loadLastListened, saveLastListened,
-} from './tts.mjs?v=1.0.1';
+} from './tts.mjs?v=1.0.2';
 import {
   generateSyncKey, validateSyncKey, loadSyncKey, saveSyncKey, loadLastSyncTime,
   markLocalDeleted, clearLocalDeleted, checkCloudStatus, pushBookMeta,
   uploadBookFull, recoverBookFromCloud, syncAllBooks, scheduleMetaSync, flushMetaSync,
   exportLibraryBackup, importLibraryBackup,
-} from './sync.mjs?v=1.0.1';
-import { setupDownload, openUpdateForBook } from './download.mjs?v=1.0.1';
+} from './sync.mjs?v=1.0.2';
+import { setupDownload, openUpdateForBook } from './download.mjs?v=1.0.2';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');
@@ -1674,46 +1674,61 @@ function openTtsSettings() {
   keyInput.value = cfg.apiKey || '';
   keyInput.onchange = () => tts.updateSettings({ apiKey: keyInput.value.trim() });
 
+  const backupUrlInput = element('input', null, 'tts-url-input');
+  Object.assign(backupUrlInput, { type: 'text', inputMode: 'url', placeholder: '备用语音接口地址（可选）', value: cfg.backupApiUrl || '' });
+  backupUrlInput.setAttribute('aria-label', '备用语音接口地址');
+  backupUrlInput.onchange = () => tts.updateSettings({ backupApiUrl: backupUrlInput.value.trim() });
+
+  const backupKeyInput = element('input', null, 'tts-url-input');
+  Object.assign(backupKeyInput, { type: 'password', placeholder: '备用接口访问密钥（可选）', value: cfg.backupApiKey || '' });
+  backupKeyInput.setAttribute('aria-label', '备用接口访问密钥');
+  backupKeyInput.onchange = () => tts.updateSettings({ backupApiKey: backupKeyInput.value.trim() });
+
+  const saveApiSettings = () => tts.updateSettings({
+    apiUrl: urlInput.value.trim(),
+    apiKey: keyInput.value.trim(),
+    backupApiUrl: backupUrlInput.value.trim(),
+    backupApiKey: backupKeyInput.value.trim(),
+    customVoice: customVoiceInput.value.trim(),
+  });
   const testRow = element('div', null, 'tts-test-row');
-  const testBtn = button('测试连接并试听', async () => {
-    tts.updateSettings({
-      apiUrl: urlInput.value.trim(),
-      apiKey: keyInput.value.trim(),
-      customVoice: customVoiceInput.value.trim(),
-    });
-    testBtn.disabled = true;
-    testBtn.textContent = '试听合成中…';
+  const makeTestButton = (label, backup) => button(label, async event => {
+    saveApiSettings();
+    const test = event.currentTarget;
+    test.disabled = true;
+    test.textContent = '试听合成中…';
+    let previewUrl;
     try {
-      const { blob } = await testTtsEndpoint(tts.settings);
-      const previewUrl = URL.createObjectURL(blob);
+      const { blob } = await testTtsEndpoint(tts.settings, { backup });
+      previewUrl = URL.createObjectURL(blob);
       const preview = new Audio(previewUrl);
-      preview.onended = () => URL.revokeObjectURL(previewUrl);
+      preview.onended = preview.onerror = () => URL.revokeObjectURL(previewUrl);
       await preview.play();
-      toast('连接成功，正在播放试听。');
+      toast(backup ? '备用接口连接成功，正在播放试听。' : '主接口连接成功，正在播放试听。');
     } catch (err) {
-      toast(`连接失败：${err?.message || '请检查网络'}`);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      toast(`${backup ? '备用' : '主'}接口连接失败：${err?.message || '请检查网络'}`);
     } finally {
-      testBtn.disabled = false;
-      testBtn.textContent = '测试连接并试听';
+      test.disabled = false;
+      test.textContent = label;
     }
-  }, 'primary');
+  }, backup ? 'secondary' : 'primary');
   const startNowBtn = button('立即开始听书', () => {
-    tts.updateSettings({
-      apiUrl: urlInput.value.trim(),
-      apiKey: keyInput.value.trim(),
-      customVoice: customVoiceInput.value.trim(),
-    });
+    saveApiSettings();
     dialog.close();
     if (active) tts.start(active.book.id, active.book.title, active.text, active.chapters, active.book.position);
   }, 'secondary');
-  testRow.append(testBtn, startNowBtn);
+  testRow.append(makeTestButton('试听主接口', false), makeTestButton('试听备用接口', true));
 
   adv.append(
     element('p', `当前语音接口：${resolveApiEndpoint(cfg.apiUrl)}`, 'tts-hint'),
     urlInput,
     keyInput,
     customVoiceInput,
+    backupUrlInput,
+    backupKeyInput,
     testRow,
+    startNowBtn,
   );
   apiFields.append(voiceRow, adv);
 

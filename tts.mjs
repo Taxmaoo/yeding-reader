@@ -71,6 +71,8 @@ export const DEFAULT_TTS_SETTINGS = Object.freeze({
   engine: 'api', // 'api' | 'web'
   apiUrl: '', // 留空时默认使用同源 ./api/tts
   apiKey: '',
+  backupApiUrl: '',
+  backupApiKey: '',
   voice: MULTI_ROLE_ID,
   customVoice: '',
   webVoice: '',
@@ -484,8 +486,11 @@ export function findChunkIndexAt(chunks, offset) {
 export function resolveApiEndpoint(rawUrl) {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return new URL('./api/tts', location.href).href;
-  if (/\/(v1\/audio\/speech|api\/tts|tts)\/?$/i.test(trimmed)) return trimmed;
-  return `${trimmed.replace(/\/+$/, '')}/v1/audio/speech`;
+  const boundary = trimmed.search(/[?#]/);
+  const path = boundary < 0 ? trimmed : trimmed.slice(0, boundary);
+  const suffix = boundary < 0 ? '' : trimmed.slice(boundary);
+  if (/\/(v1\/audio\/speech|api\/tts(?:\/backup)?|tts)\/?$/i.test(path)) return trimmed;
+  return `${path.replace(/\/+$/, '')}/v1/audio/speech${suffix}`;
 }
 
 export function getActiveVoice(settings) {
@@ -527,40 +532,89 @@ function buildTtsRequestBody(text, settings, roleSegments) {
   };
 }
 
-async function requestSpeech(endpoint, text, settings, headers, signal, roleSegments) {
+async function requestSpeech(endpoint, text, settings, headers, signal, roleSegments, requireMultiRole = false) {
   const body = buildTtsRequestBody(text, settings, roleSegments);
   const send = payload => fetch(endpoint, { method: 'POST', headers, signal, body: JSON.stringify(payload) });
   const response = await send(body);
-  if (!settings.apiUrl?.trim() || getActiveVoice(settings) !== MULTI_ROLE_ID || ![400, 422].includes(response.status)) {
+  if (requireMultiRole || !settings.apiUrl?.trim() || getActiveVoice(settings) !== MULTI_ROLE_ID || ![400, 422].includes(response.status)) {
     return response;
   }
   await response.body?.cancel().catch(() => {});
   return send({ model: 'tts-1', input: text, voice: 'alloy', response_format: 'mp3', speed: 1.0 });
 }
 
-export async function testTtsEndpoint(settings) {
-  const endpoint = resolveApiEndpoint(settings.apiUrl);
+function speechSource(settings, backup) {
+  const apiUrl = backup ? settings.backupApiUrl?.trim() : settings.apiUrl;
+  if (backup && !apiUrl) return null;
+  const endpoint = resolveApiEndpoint(apiUrl);
+  const apiKey = backup ? settings.backupApiKey : settings.apiKey;
   const headers = { 'Content-Type': 'application/json' };
-  if (settings.apiKey?.trim()) headers.Authorization = `Bearer ${settings.apiKey.trim()}`;
+  if (apiKey?.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`;
+  return { endpoint, headers, settings: { ...settings, apiUrl }, requireMultiRole: backup };
+}
+
+function configuredBackup(settings, primary) {
+  const backup = speechSource(settings, true);
+  if (!backup) return null;
+  const url = new URL(backup.endpoint, location.href);
+  const main = new URL(primary.endpoint, location.href);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.href === main.href) {
+    throw new Error('备用语音接口需要单独的 HTTP/HTTPS 地址');
+  }
+  return backup;
+}
+
+async function fetchSpeechBytes(source, text, roleSegments, { signal, timeout = 35000, verifyMp3 = false } = {}) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(cancel, timeout);
+  try {
+    const response = await requestSpeech(source.endpoint, text, source.settings, source.headers, controller.signal, roleSegments, source.requireMultiRole);
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      throw new Error(`HTTP ${response.status}${detail ? ` ${detail.slice(0, 80)}` : ''}`);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (!bytes.length) throw new Error('返回音频为空');
+    if (verifyMp3) {
+      const frames = stripMp3MetadataFrame(bytes);
+      if (!hasCompleteMp3Frame(frames)) {
+        throw new Error('语音接口没有返回有效的 MP3');
+      }
+    }
+    return bytes;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+function hasCompleteMp3Frame(bytes) {
+  if (bytes.length < 4 || bytes[0] !== 0xff || (bytes[1] & 0xe6) !== 0xe2) return false;
+  const version = (bytes[1] >> 3) & 3;
+  if (version === 1) return false;
+  const bitrateIndex = bytes[2] >> 4;
+  const rateIndex = (bytes[2] >> 2) & 3;
+  const bitrate = (version === 3 ? BR_MPEG1_L3 : BR_MPEG2_L3)[bitrateIndex];
+  const rate = (version === 3 ? SR_MPEG1 : version === 2 ? SR_MPEG2 : SR_MPEG25)[rateIndex];
+  if (!bitrate || !rate) return false;
+  const length = Math.floor((version === 3 ? 144000 : 72000) * bitrate / rate) + ((bytes[2] >> 1) & 1);
+  return length <= bytes.length;
+}
+
+export async function testTtsEndpoint(settings, { backup = false } = {}) {
+  const primary = speechSource(settings, false);
+  const source = backup ? configuredBackup(settings, primary) : primary;
+  if (!source) throw new Error('请先填写备用接口地址');
 
   const sampleText = getActiveVoice(settings) === MULTI_ROLE_ID
     ? '夜色渐深，老周推开了门。他说：“今天有你的新信。”她答道：“谢谢你。”'
     : '语音连接成功，祝你听书愉快。';
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
-  try {
-    const response = await requestSpeech(endpoint, sampleText, settings, headers, controller.signal);
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '');
-      throw new Error(`HTTP ${response.status}${detail ? `: ${detail.slice(0, 120)}` : ''}`);
-    }
-    const blob = await response.blob();
-    if (!blob.size) throw new Error('返回音频为空');
-    return { blob, endpoint };
-  } finally {
-    clearTimeout(timer);
-  }
+  const bytes = await fetchSpeechBytes(source, sampleText, undefined, { timeout: 20000, verifyMp3: backup });
+  return { blob: new Blob([bytes], { type: 'audio/mpeg' }), endpoint: source.endpoint };
 }
 
 export class TtsController {
@@ -576,6 +630,7 @@ export class TtsController {
     this.chunks = [];
     this.chunkIndex = -1;
     this.sessionToken = 0;
+    this.speechSession = null;
 
     // 原始段级 MP3 字节缓存：chunkIndex -> { bytes, promise }（提前缓存 8 段，切换零等待）
     this.rawCache = new Map();
@@ -603,6 +658,11 @@ export class TtsController {
     this.wakeLock = null;
 
     this.#bindAudioEvents();
+    globalThis.addEventListener?.('online', () => {
+      const session = this.speechSession;
+      if (session?.waiting) void this.#playFromChunk(this.chunkIndex, { fastStart: true, quietRetry: true });
+      this.#schedulePrimaryProbe(0);
+    });
   }
 
   #bindAudioEvents() {
@@ -617,6 +677,7 @@ export class TtsController {
 
     this.audio.addEventListener('pause', () => {
       if (!this.active || this.switching || this.inKeepAlive) return;
+      if (this.speechSession?.backup && this.audio.ended) return;
       this.playing = false;
       this.#syncMediaSession();
       this.#emitState();
@@ -648,7 +709,7 @@ export class TtsController {
       const nearEnd = effectiveDur > 0.4 && (effectiveDur - currentTime) <= endMargin;
       const wrapped = this.lastTime > Math.max(0.45, effectiveDur * 0.5) && currentTime < this.lastTime - 0.3;
       this.lastTime = currentTime;
-      if (nearEnd || wrapped) {
+      if (this.audio.loop && (nearEnd || wrapped)) {
         this.#advanceToNextTrack({ auto: true });
       }
     });
@@ -694,6 +755,8 @@ export class TtsController {
     const prevUrl = this.settings.apiUrl;
     const prevKey = this.settings.apiKey;
     const prevWebVoice = this.settings.webVoice;
+    const prevBackupUrl = this.settings.backupApiUrl;
+    const prevBackupKey = this.settings.backupApiKey;
 
     this.settings = { ...this.settings, ...patch };
     saveTtsSettings(this.settings);
@@ -703,6 +766,8 @@ export class TtsController {
       prevVoice !== getActiveVoice(this.settings) ||
       prevUrl !== this.settings.apiUrl ||
       prevKey !== this.settings.apiKey ||
+      prevBackupUrl !== this.settings.backupApiUrl ||
+      prevBackupKey !== this.settings.backupApiKey ||
       prevWebVoice !== this.settings.webVoice;
 
     if (sourceChanged) {
@@ -833,6 +898,8 @@ export class TtsController {
           await this.audio.play();
           this.#syncMediaSession();
           this.#emitState();
+          this.#schedulePrimaryProbe();
+          this.#preparePrimaryTrack();
           return;
         } catch {
           // 失败时重播当前段
@@ -854,6 +921,12 @@ export class TtsController {
     this.loading = false;
     this.switching = false;
     this.inKeepAlive = false;
+    if (this.speechSession) {
+      this.speechSession.waiting = false;
+      clearTimeout(this.speechSession.probeTimer);
+      this.speechSession.probeTimer = null;
+    }
+    this.#discardPrimaryTrack();
     if (this.settings.engine === 'api') {
       this.audio.pause();
     } else if ('speechSynthesis' in window) {
@@ -1010,15 +1083,25 @@ export class TtsController {
     return { start: startIndex, end };
   }
 
-  async #buildTrack(startIndex, endIndex) {
+  async #buildTrack(startIndex, endIndex, recovery = null) {
+    const session = this.speechSession;
     const items = [];
+    let usesBackup = false;
     for (let i = startIndex; i <= endIndex; i++) {
-      const bytes = await this.#ensureChunkBytes(i);
+      if (session !== this.speechSession || recovery?.signal.aborted) throw new DOMException('已取消语音请求', 'AbortError');
+      let bytes;
+      if (recovery) {
+        bytes = await this.#fetchChunkAudio(recovery.primary, this.chunks[i], recovery.signal, 8000, true);
+      } else {
+        const entry = await this.#ensureChunkBytes(i);
+        bytes = entry.bytes;
+        usesBackup ||= entry.usesBackup;
+      }
       items.push({ chunkIndex: i, bytes });
     }
     const { bytes, timeline, totalSec } = stitchMp3Segments(items);
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
-    return { startIndex, endIndex, timeline, totalSec, blobUrl };
+    return { startIndex, endIndex, timeline, totalSec, blobUrl, usesBackup };
   }
 
   #prepareNextTrack(afterEndIndex) {
@@ -1029,9 +1112,9 @@ export class TtsController {
     this.#revokeNextTrack();
     this.nextTrackStartIndex = nextStart;
     const { start, end } = this.#computeTrackSpan(nextStart, false);
-    this.nextTrackPromise = this.#buildTrack(start, end)
+    const pending = this.#buildTrack(start, end)
       .then(built => {
-        if (this.nextTrackStartIndex === nextStart && this.active) {
+        if (this.nextTrackPromise === pending && this.active) {
           this.nextTrackReady = built;
           return built;
         }
@@ -1039,15 +1122,16 @@ export class TtsController {
         return null;
       })
       .catch(() => {
-        if (this.nextTrackStartIndex === nextStart) {
+        if (this.nextTrackPromise === pending) {
           this.nextTrackStartIndex = -1;
           this.nextTrackPromise = null;
         }
         return null;
       });
+    this.nextTrackPromise = pending;
   }
 
-  async #playFromChunk(startIndex, { fromUser = false, resumeTime = 0, fastStart = false } = {}) {
+  async #playFromChunk(startIndex, { fromUser = false, resumeTime = 0, fastStart = false, retryPrimary = false, quietRetry = false } = {}) {
     const chunk = this.chunks[startIndex];
     if (!chunk || !this.active) return;
 
@@ -1064,24 +1148,38 @@ export class TtsController {
 
     this.switching = true;
     this.loading = true;
+    const session = this.speechSession;
+    session.waiting = false;
     this.#emitState();
 
+    const candidate = session.recovery;
+    const recoveredTrack = candidate?.anchor === this.track && candidate.ready?.startIndex === startIndex ? candidate.ready : null;
+    if (recoveredTrack) candidate.ready = null;
+    this.#discardPrimaryTrack();
     // 立刻启动后台 8 段预缓存，绝不干等
-    this.#schedulePrefetch(startIndex);
+    if (!recoveredTrack && !retryPrimary) this.#schedulePrefetch(startIndex);
 
     // 优先直接拿已经提前拼好的下一轨（0ms 网络等待！）
-    let builtTrack = null;
-    if (this.nextTrackStartIndex === startIndex && this.nextTrackReady) {
+    let builtTrack = recoveredTrack;
+    if (!recoveredTrack && !retryPrimary && this.nextTrackStartIndex === startIndex && this.nextTrackReady) {
       builtTrack = this.nextTrackReady;
       this.nextTrackReady = null;
       this.nextTrackPromise = null;
       this.nextTrackStartIndex = -1;
-    } else if (this.nextTrackStartIndex === startIndex && this.nextTrackPromise) {
+    } else if (!session.backup && this.nextTrackStartIndex === startIndex && this.nextTrackPromise) {
+      const pending = this.nextTrackPromise;
       this.#enterSilentKeepAlive();
-      builtTrack = await this.nextTrackPromise;
-      this.nextTrackReady = null;
-      this.nextTrackPromise = null;
-      this.nextTrackStartIndex = -1;
+      builtTrack = await pending;
+      if (token !== this.sessionToken || !this.active) return;
+      if (this.nextTrackPromise === pending) {
+        this.nextTrackReady = null;
+        this.nextTrackPromise = null;
+        this.nextTrackStartIndex = -1;
+      }
+    } else if (session.backup && !recoveredTrack && !retryPrimary) {
+      // 备用未拼完整时先播放连续可用的段，避免为了等后面的段而暂停。
+      this.#revokeNextTrack();
+      fastStart = true;
     }
 
     try {
@@ -1093,7 +1191,9 @@ export class TtsController {
           if (!this.rawCache.get(i)?.bytes) { allReady = false; break; }
         }
         if (!allReady) this.#enterSilentKeepAlive();
-        builtTrack = await this.#buildTrack(start, end);
+        builtTrack = retryPrimary
+          ? await this.#buildTrack(start, start, { primary: session.primary, signal: session.controller.signal })
+          : await this.#buildTrack(start, end);
       }
 
       if (token !== this.sessionToken || !this.active) {
@@ -1104,7 +1204,7 @@ export class TtsController {
       const prevUrl = this.track?.blobUrl;
       this.track = builtTrack;
       this.inKeepAlive = false;
-      this.audio.loop = true;
+      this.audio.loop = session.mode === 'primary';
       this.audio.src = builtTrack.blobUrl;
       this.#applyPlaybackRate();
       this.lastTime = 0;
@@ -1133,9 +1233,19 @@ export class TtsController {
       this.#syncMediaSession();
       this.#emitState();
 
+      if (recoveredTrack || retryPrimary) {
+        this.#revokeNextTrack();
+        this.#finishPrimaryRecovery(session);
+      } else if (builtTrack.usesBackup && !session.backupPlayed) {
+        session.backupPlayed = true;
+        this.cb.onToast?.('备用接口播放中。');
+      }
+
       // 立刻开始提前缓存并预拼下一整条 6 段连续音轨
       this.#schedulePrefetch(builtTrack.endIndex);
       this.#prepareNextTrack(builtTrack.endIndex);
+      this.#schedulePrimaryProbe();
+      this.#preparePrimaryTrack();
       this.#pruneRawCache(startIndex);
     } catch (err) {
       if (token !== this.sessionToken || !this.active) return;
@@ -1148,6 +1258,21 @@ export class TtsController {
 
       if (err?.name === 'NotAllowedError') {
         this.cb.onToast?.('浏览器拦截了自动播放，请轻点播放键继续。');
+        return;
+      }
+      if (recoveredTrack) {
+        // 仍保留备用成品轨，遇到浏览器解码错误时从同一段继续。
+        URL.revokeObjectURL(recoveredTrack.blobUrl);
+        if (this.track === recoveredTrack) this.track = null;
+        this.#resetPrimaryProbes(session);
+        return this.#playFromChunk(startIndex, { fastStart: true });
+      }
+      if (session.backup && session.mode === 'backup') {
+        if (retryPrimary) this.#resetPrimaryProbes(session);
+        session.waiting = true;
+        this.cb.onPauseProgress?.(chunk, 0);
+        if (!quietRetry) this.cb.onToast?.('语音连接中断，进度已保留。');
+        this.#schedulePrimaryProbe();
         return;
       }
       const hint = !this.settings.apiUrl?.trim()
@@ -1185,38 +1310,135 @@ export class TtsController {
     return dialogueSegments(context.chapterText, context.quotes, chunk.start - context.chapterStart, chunk.end - context.chapterStart);
   }
 
+  #fetchChunkAudio(source, chunk, signal, timeout, verifyMp3) {
+    const roleSegments = getActiveVoice(source.settings) === MULTI_ROLE_ID ? this.#roleSegmentsForChunk(chunk) : undefined;
+    return fetchSpeechBytes(source, chunk.text, roleSegments, { signal, timeout, verifyMp3 });
+  }
+
+  async #requestChunkAudio(session, chunk) {
+    const { primary, backup, controller } = session;
+    const signal = controller.signal;
+    const revision = session.revision;
+    if (session.mode === 'primary') {
+      try {
+        const bytes = await this.#fetchChunkAudio(primary, chunk, signal, backup ? 8000 : 35000, Boolean(backup));
+        return { bytes, usesBackup: false };
+      } catch (error) {
+        if (!backup || signal.aborted || revision !== session.revision) throw error;
+        if (session.mode === 'primary') {
+          session.mode = 'backup';
+          if (this.track && !this.switching && !this.inKeepAlive) this.audio.loop = false;
+          this.#schedulePrimaryProbe();
+        }
+      }
+    }
+    const bytes = await this.#fetchChunkAudio(backup, chunk, signal, 18000, true);
+    return { bytes, usesBackup: true };
+  }
+
+  #schedulePrimaryProbe(delay) {
+    const session = this.speechSession;
+    if (!this.active || session?.mode !== 'backup' || session.probeTimer || session.probing
+        || !(this.playing || this.loading || session.waiting) || globalThis.navigator?.onLine === false) return;
+
+    if (session.successes >= 2) {
+      if (session.waiting) {
+        void this.#playFromChunk(this.chunkIndex, { fastStart: true, retryPrimary: true });
+      } else {
+        this.#preparePrimaryTrack();
+      }
+      return;
+    }
+    const interval = session.successes ? 6000 : Math.min(8000 * 2 ** session.failures, 60000);
+    session.probeTimer = setTimeout(() => {
+      session.probeTimer = null;
+      void this.#probePrimary(session);
+    }, delay ?? interval);
+  }
+
+  async #probePrimary(session) {
+    if (session !== this.speechSession || session.mode !== 'backup' || !(this.playing || this.loading || session.waiting)) return;
+    session.probing = true;
+    try {
+      await fetchSpeechBytes(session.primary, '语音连接测试。', undefined, {
+        signal: session.controller.signal, timeout: 6000, verifyMp3: true,
+      });
+      session.successes++;
+      session.failures = 0;
+    } catch {
+      this.#resetPrimaryProbes(session);
+      if (session === this.speechSession && session.waiting) {
+        void this.#playFromChunk(this.chunkIndex, { fastStart: true, quietRetry: true });
+      }
+    } finally {
+      session.probing = false;
+      if (session === this.speechSession) this.#schedulePrimaryProbe();
+    }
+  }
+
+  #resetPrimaryProbes(session) {
+    session.successes = 0;
+    session.failures = Math.min(session.failures + 1, 3);
+  }
+
+  #preparePrimaryTrack() {
+    const session = this.speechSession;
+    const anchor = this.track;
+    if (session?.mode !== 'backup' || session.successes < 2 || !this.playing || this.switching || !anchor || session.recovery) return;
+    const nextStart = anchor.endIndex + 1;
+    if (nextStart >= this.chunks.length) return;
+
+    const candidate = { anchor, controller: new AbortController(), ready: null };
+    session.recovery = candidate;
+    const { start, end } = this.#computeTrackSpan(nextStart, false);
+    this.#buildTrack(start, end, { primary: session.primary, signal: candidate.controller.signal })
+      .then(track => {
+        if (session.recovery === candidate) candidate.ready = track;
+        else URL.revokeObjectURL(track.blobUrl);
+      })
+      .catch(() => {
+        if (session.recovery !== candidate) return;
+        session.recovery = null;
+        this.#resetPrimaryProbes(session);
+        this.#schedulePrimaryProbe();
+      });
+  }
+
+  #discardPrimaryTrack() {
+    const session = this.speechSession;
+    const candidate = session?.recovery;
+    if (!candidate) return;
+    session.recovery = null;
+    candidate.controller.abort();
+    if (candidate.ready) URL.revokeObjectURL(candidate.ready.blobUrl);
+  }
+
+  #finishPrimaryRecovery(session) {
+    session.mode = 'primary';
+    this.audio.loop = true;
+    session.revision++;
+    session.successes = 0;
+    session.failures = 0;
+    // 此刻已经接上主接口的成品音轨，才清理后面预取的备用音频。
+    for (const [index, entry] of this.rawCache) {
+      if (!entry.bytes || entry.usesBackup) this.rawCache.delete(index);
+    }
+    if (session.backupPlayed) this.cb.onToast?.('已恢复主接口。');
+    session.backupPlayed = false;
+  }
+
   #ensureChunkBytes(index) {
     const existing = this.rawCache.get(index);
     if (existing) return existing.promise;
 
     const chunk = this.chunks[index];
-    const endpoint = resolveApiEndpoint(this.settings.apiUrl);
-    const headers = { 'Content-Type': 'application/json' };
-    if (this.settings.apiKey?.trim()) headers.Authorization = `Bearer ${this.settings.apiKey.trim()}`;
-
     const entry = { bytes: null, promise: null };
-    entry.promise = (async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 35000);
-      try {
-        const roleSegments = getActiveVoice(this.settings) === MULTI_ROLE_ID ? this.#roleSegmentsForChunk(chunk) : undefined;
-        const response = await requestSpeech(endpoint, chunk.text, this.settings, headers, controller.signal, roleSegments);
-        if (!response.ok) {
-          const detail = await response.text().catch(() => '');
-          throw new Error(`HTTP ${response.status}${detail ? ` ${detail.slice(0, 60)}` : ''}`);
-        }
-        const buf = await response.arrayBuffer();
-        if (!buf.byteLength) throw new Error('返回音频为空');
-        const bytes = new Uint8Array(buf);
-        entry.bytes = bytes;
-        return bytes;
-      } catch (err) {
+    entry.promise = this.#requestChunkAudio(this.speechSession, chunk)
+      .then(audio => Object.assign(entry, audio))
+      .catch(error => {
         if (this.rawCache.get(index) === entry) this.rawCache.delete(index);
-        throw err;
-      } finally {
-        clearTimeout(timer);
-      }
-    })();
+        throw error;
+      });
 
     this.rawCache.set(index, entry);
     return entry.promise;
@@ -1264,6 +1486,18 @@ export class TtsController {
   }
 
   #clearAllCaches() {
+    this.#discardPrimaryTrack();
+    if (this.speechSession) {
+      clearTimeout(this.speechSession.probeTimer);
+      this.speechSession.controller.abort();
+    }
+    const primary = speechSource(this.settings, false);
+    let backup = null;
+    try { backup = configuredBackup(this.settings, primary); } catch { /* 在试听时显示具体配置错误 */ }
+    this.speechSession = {
+      primary, backup, controller: new AbortController(), mode: 'primary', revision: 0,
+      probeTimer: null, probing: false, successes: 0, failures: 0, recovery: null, waiting: false, backupPlayed: false,
+    };
     this.prefetchQueue = [];
     this.rawCache.clear();
     if (this.track?.blobUrl) URL.revokeObjectURL(this.track.blobUrl);
