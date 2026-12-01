@@ -1,21 +1,21 @@
-import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.2';
+import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.3';
 import {
   listBooks, listTextIds, readText, saveBook, addBook, putBook, deleteBook,
   saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows,
-} from './storage.mjs?v=1.0.2';
+} from './storage.mjs?v=1.0.3';
 import {
   TtsController, EDGE_VOICES, SLEEP_OPTIONS,
   testTtsEndpoint, resolveApiEndpoint, loadLastListened, saveLastListened,
-} from './tts.mjs?v=1.0.2';
+} from './tts.mjs?v=1.0.3';
 import {
   generateSyncKey, validateSyncKey, loadSyncKey, saveSyncKey, loadLastSyncTime,
   markLocalDeleted, clearLocalDeleted, checkCloudStatus, pushBookMeta,
   uploadBookFull, recoverBookFromCloud, syncAllBooks, scheduleMetaSync, flushMetaSync,
   exportLibraryBackup, importLibraryBackup,
-} from './sync.mjs?v=1.0.2';
-import { setupDownload, openUpdateForBook } from './download.mjs?v=1.0.2';
+} from './sync.mjs?v=1.0.3';
+import { setupDownload, openUpdateForBook } from './download.mjs?v=1.0.3';
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.0.3';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');
@@ -1675,7 +1675,7 @@ function openTtsSettings() {
   keyInput.onchange = () => tts.updateSettings({ apiKey: keyInput.value.trim() });
 
   const backupUrlInput = element('input', null, 'tts-url-input');
-  Object.assign(backupUrlInput, { type: 'text', inputMode: 'url', placeholder: '备用语音接口地址（可选）', value: cfg.backupApiUrl || '' });
+  Object.assign(backupUrlInput, { type: 'text', inputMode: 'url', placeholder: '备用地址（留空用本站免费备用）', value: cfg.backupApiUrl || '' });
   backupUrlInput.setAttribute('aria-label', '备用语音接口地址');
   backupUrlInput.onchange = () => tts.updateSettings({ backupApiUrl: backupUrlInput.value.trim() });
 

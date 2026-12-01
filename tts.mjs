@@ -489,7 +489,7 @@ export function resolveApiEndpoint(rawUrl) {
   const boundary = trimmed.search(/[?#]/);
   const path = boundary < 0 ? trimmed : trimmed.slice(0, boundary);
   const suffix = boundary < 0 ? '' : trimmed.slice(boundary);
-  if (/\/(v1\/audio\/speech|api\/tts(?:\/backup)?|tts)\/?$/i.test(path)) return trimmed;
+  if (/\/(v1\/audio\/speech|api\/tts(?:\/(?:free-)?backup)?|tts)\/?$/i.test(path)) return trimmed;
   return `${path.replace(/\/+$/, '')}/v1/audio/speech${suffix}`;
 }
 
@@ -564,6 +564,35 @@ function configuredBackup(settings, primary) {
   return backup;
 }
 
+let siteBackupCheck;
+
+async function siteBackupSource(settings, primary) {
+  const healthUrl = new URL('./health', location.href);
+  if (!['https:', 'http:'].includes(healthUrl.protocol)) return null;
+  if (siteBackupCheck?.url !== healthUrl.href || siteBackupCheck.expires <= Date.now()) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    siteBackupCheck = {
+      url: healthUrl.href,
+      expires: Date.now() + 60000,
+      status: (async () => {
+        try {
+          const response = await fetch(healthUrl.href, { cache: 'no-store', signal: controller.signal });
+          return response.ok && (await response.json()).ttsFreeBackup === true;
+        } catch {
+          return false;
+        } finally {
+          clearTimeout(timer);
+        }
+      })(),
+    };
+  }
+  if (!await siteBackupCheck.status) return null;
+  const endpoint = new URL('./api/tts/free-backup', healthUrl).href;
+  if (endpoint === new URL(primary.endpoint, location.href).href) return null;
+  return { ...speechSource({ ...settings, backupApiUrl: endpoint, backupApiKey: '' }, true), siteFreeBackup: true };
+}
+
 async function fetchSpeechBytes(source, text, roleSegments, { signal, timeout = 35000, verifyMp3 = false } = {}) {
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -606,8 +635,11 @@ function hasCompleteMp3Frame(bytes) {
 
 export async function testTtsEndpoint(settings, { backup = false } = {}) {
   const primary = speechSource(settings, false);
-  const source = backup ? configuredBackup(settings, primary) : primary;
-  if (!source) throw new Error('请先填写备用接口地址');
+  let source = primary;
+  if (backup) {
+    source = settings.backupApiUrl?.trim() ? configuredBackup(settings, primary) : await siteBackupSource(settings, primary);
+    if (!source) throw new Error('本站免费备用未开通，请填写备用接口地址');
+  }
 
   const sampleText = getActiveVoice(settings) === MULTI_ROLE_ID
     ? '夜色渐深，老周推开了门。他说：“今天有你的新信。”她答道：“谢谢你。”'
@@ -1316,14 +1348,21 @@ export class TtsController {
   }
 
   async #requestChunkAudio(session, chunk) {
-    const { primary, backup, controller } = session;
+    const { primary, controller } = session;
     const signal = controller.signal;
     const revision = session.revision;
+    if (session.useSiteBackup && !session.backupLookup) {
+      session.backupLookup = siteBackupSource(primary.settings, primary).then(source => {
+        if (!signal.aborted) session.backup = source;
+        return source;
+      }).catch(() => null);
+    }
     if (session.mode === 'primary') {
       try {
-        const bytes = await this.#fetchChunkAudio(primary, chunk, signal, backup ? 8000 : 35000, Boolean(backup));
+        const bytes = await this.#fetchChunkAudio(primary, chunk, signal, session.backup ? 8000 : 35000, Boolean(session.backup));
         return { bytes, usesBackup: false };
       } catch (error) {
+        const backup = session.backup ?? await session.backupLookup;
         if (!backup || signal.aborted || revision !== session.revision) throw error;
         if (session.mode === 'primary') {
           session.mode = 'backup';
@@ -1332,7 +1371,7 @@ export class TtsController {
         }
       }
     }
-    const bytes = await this.#fetchChunkAudio(backup, chunk, signal, 18000, true);
+    const bytes = await this.#fetchChunkAudio(session.backup, chunk, signal, 18000, true);
     return { bytes, usesBackup: true };
   }
 
@@ -1447,6 +1486,7 @@ export class TtsController {
   // 受控并发（最多 2 路）持续提前缓存后面 8 个自然段，不抢占当前段带宽
   #schedulePrefetch(anchorIndex) {
     if (this.settings.engine !== 'api' || !this.active) return;
+    if (this.speechSession?.mode === 'backup' && this.speechSession.backup?.siteFreeBackup) return;
     for (let offset = 1; offset <= 8; offset++) {
       const target = anchorIndex + offset;
       if (target < this.chunks.length && !this.rawCache.has(target) && !this.prefetchQueue.includes(target)) {
@@ -1457,6 +1497,7 @@ export class TtsController {
   }
 
   #drainPrefetchQueue() {
+    if (this.speechSession?.mode === 'backup' && this.speechSession.backup?.siteFreeBackup) return;
     while (this.active && this.activePrefetches < 2 && this.prefetchQueue.length > 0) {
       const target = this.prefetchQueue.shift();
       if (this.rawCache.has(target) || target < this.chunkIndex) continue;
@@ -1496,6 +1537,7 @@ export class TtsController {
     try { backup = configuredBackup(this.settings, primary); } catch { /* 在试听时显示具体配置错误 */ }
     this.speechSession = {
       primary, backup, controller: new AbortController(), mode: 'primary', revision: 0,
+      useSiteBackup: !this.settings.backupApiUrl?.trim(), backupLookup: null,
       probeTimer: null, probing: false, successes: 0, failures: 0, recovery: null, waiting: false, backupPlayed: false,
     };
     this.prefetchQueue = [];
