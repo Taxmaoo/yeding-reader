@@ -1903,14 +1903,18 @@ async function synthesizeEdgeTts(text, voice, speed) {
   return merged;
 }
 
-async function synthesizeSegments(segments, defaultVoice, defaultSpeed) {
-  const valid = segments
+function normalizeTtsSegments(segments, defaultVoice, defaultSpeed) {
+  return segments
     .map(s => ({
       text: String(s?.text || '').trim(),
       voice: String(s?.voice || defaultVoice || 'zh-CN-YunjianNeural').trim(),
       speed: s?.speed ?? defaultSpeed ?? 1.0,
     }))
     .filter(s => s.text.length > 0);
+}
+
+async function synthesizeSegments(segments, defaultVoice, defaultSpeed) {
+  const valid = normalizeTtsSegments(segments, defaultVoice, defaultSpeed);
   if (!valid.length) throw new Error('segments 不能为空');
 
   const totalChars = valid.reduce((sum, s) => sum + s.text.length, 0);
@@ -1940,6 +1944,56 @@ async function synthesizeSegments(segments, defaultVoice, defaultSpeed) {
   return merged;
 }
 
+function azureBackupConfigured(env) {
+  return Boolean(env?.AZURE_SPEECH_KEY && env?.TTS_BACKUP_ACCESS_KEY && /^[a-z0-9]+$/.test(env?.AZURE_SPEECH_REGION || ''));
+}
+
+async function handleTtsBackup(request, env) {
+  const headers = { ...corsHeaders(), 'Cache-Control': 'no-store' };
+  if (!azureBackupConfigured(env)) {
+    return Response.json({ error: '备用语音未配置' }, { status: 503, headers });
+  }
+  if (request.headers.get('Authorization') !== `Bearer ${env.TTS_BACKUP_ACCESS_KEY}`) {
+    return Response.json({ error: 'Unauthorized' }, { status: 401, headers });
+  }
+
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== 'object') return Response.json({ error: '语音请求格式无效' }, { status: 400, headers });
+  const entries = Array.isArray(body.segments) && body.segments.length
+    ? body.segments
+    : [{ text: body.input || body.text }];
+  const segments = normalizeTtsSegments(entries, body.voice, body.speed);
+  const totalChars = segments.reduce((sum, segment) => sum + segment.text.length, 0);
+  if (!totalChars || totalChars > 3500 || segments.length > 120) {
+    return Response.json({ error: '需提供 1 至 3500 字，最多 120 个音色片段' }, { status: 400, headers });
+  }
+
+  const voices = segments.map(({ text, voice, speed }) =>
+    `<voice name='${escapeXml(voice)}'><prosody rate='${speedToRate(speed)}'>${escapeXml(text)}</prosody></voice>`);
+  const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>${voices.join('')}</speak>`;
+  try {
+    const audio = await fetch(`https://${env.AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(16000),
+      headers: {
+        'Ocp-Apim-Subscription-Key': env.AZURE_SPEECH_KEY,
+        'Content-Type': 'application/ssml+xml',
+        'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3',
+        'User-Agent': 'yeding-reader',
+      },
+      body: ssml,
+    });
+    if (!audio.ok) {
+      await audio.body?.cancel().catch(() => {});
+      return Response.json({ error: `备用语音合成失败（HTTP ${audio.status}）` }, { status: 502, headers });
+    }
+    return new Response(audio.body, { headers: { ...headers, 'Content-Type': 'audio/mpeg' } });
+  } catch {
+    return Response.json({ error: '备用语音暂时无法连接' }, { status: 502, headers });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1950,7 +2004,7 @@ export default {
 
     if (url.pathname === '/health') {
       return Response.json(
-        { ok: true, engine: 'cloudflare-edge-tts', version: 'v4', multiRole: true, cloudVault: Boolean(env?.DB) },
+        { ok: true, engine: 'cloudflare-edge-tts', version: 'v4', multiRole: true, cloudVault: Boolean(env?.DB), ttsBackup: azureBackupConfigured(env) },
         { headers: corsHeaders() },
       );
     }
@@ -1963,6 +2017,8 @@ export default {
     if (url.pathname === '/api/fanqie' || url.pathname.startsWith('/api/fanqie/')) {
       return handleFanqie(request, env);
     }
+
+    if (url.pathname === '/api/tts/backup' && request.method === 'POST') return handleTtsBackup(request, env);
 
     if ((url.pathname === '/v1/audio/speech' || url.pathname === '/api/tts') && request.method === 'POST') {
       if (env?.API_KEY) {
