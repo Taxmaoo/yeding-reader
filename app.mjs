@@ -1,21 +1,21 @@
-import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.0';
+import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.1';
 import {
   listBooks, listTextIds, readText, saveBook, addBook, putBook, deleteBook,
   saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows,
-} from './storage.mjs?v=1.0.0';
+} from './storage.mjs?v=1.0.1';
 import {
   TtsController, EDGE_VOICES, SLEEP_OPTIONS,
   testTtsEndpoint, resolveApiEndpoint, loadLastListened, saveLastListened,
-} from './tts.mjs?v=1.0.0';
+} from './tts.mjs?v=1.0.1';
 import {
   generateSyncKey, validateSyncKey, loadSyncKey, saveSyncKey, loadLastSyncTime,
   markLocalDeleted, clearLocalDeleted, checkCloudStatus, pushBookMeta,
   uploadBookFull, recoverBookFromCloud, syncAllBooks, scheduleMetaSync, flushMetaSync,
   exportLibraryBackup, importLibraryBackup,
-} from './sync.mjs?v=1.0.0';
-import { setupDownload, openUpdateForBook } from './download.mjs?v=1.0.0';
+} from './sync.mjs?v=1.0.1';
+import { setupDownload, openUpdateForBook } from './download.mjs?v=1.0.1';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');

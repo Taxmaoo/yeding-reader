@@ -12,7 +12,7 @@ export const EDGE_VOICES = Object.freeze([
   {
     id: MULTI_ROLE_ID,
     name: '升级版 · 多角色',
-    desc: '旁白大叔 + 男女对话分声',
+    desc: '按说话人分配旁白、男声和女声',
     badge: '多角色',
   },
   {
@@ -113,76 +113,138 @@ export function saveLastListened(record) {
   }
 }
 
-// 多角色自动分声：识别旁白与引号内对话，结合紧邻上下文智能分配男女声。
-const FEMALE_CUE = /她|姑娘|少女|女孩|女士|小姐|夫人|太太|妻子|老婆|妈妈|母亲|母后|姐姐|妹妹|师姐|师妹|学姐|学妹|阿姨|大嫂|嫂子|大娘|婆婆|公主|皇后|妃|仙子|丫鬟|女秘书|女助理|娇声|娇笑|柔声|轻笑|抿嘴|眨眨眼/;
-const MALE_CUE = /他|男子|男人|少年|男孩|先生|书记|县长|市长|局长|主任|老板|总管|老头|大叔|大哥|兄弟|小弟|爷爷|父亲|爸爸|师兄|师弟|少爷|公子|王爷|皇帝|将军|队长|老大|大喝|冷哼|沉声|皱眉|朗声/;
-
 const ROLE_VOICES = Object.freeze({
   narrator: 'zh-CN-YunjianNeural',
-  maleA: 'zh-CN-YunxiNeural',
-  maleB: 'zh-CN-YunyangNeural',
-  femaleA: 'zh-CN-XiaoxiaoNeural',
-  femaleB: 'zh-CN-XiaoyiNeural',
+  male: ['zh-CN-YunxiNeural', 'zh-CN-YunyangNeural'],
+  female: ['zh-CN-XiaoxiaoNeural', 'zh-CN-XiaoyiNeural'],
 });
 
+// 先从旁白采集明确的人物线索，再按整章判断对白归属。职业和语气都不能决定性别。
+const DIALOGUE = /“[^“”]*”|「[^「」]*」|『[^『』]*』|"[^"]*"/g;
+const SENTENCE_BREAK = /[。！？!?；;\r\n]/;
+const FEMALE_TITLE = '娘亲|女儿|女子|女人|女生|女童|姑娘|少女|女孩|女士|小姐|夫人|太太|妻子|老婆|妈妈|母亲|母后|姐姐|妹妹|师姐|师妹|学姐|学妹|阿姨|大嫂|嫂子|大娘|婆婆|公主|皇后|王妃|仙子|丫鬟|女的';
+const MALE_TITLE = '爹爹|儿子|男子|男人|男生|男童|少年|男孩|先生|老头|大叔|大哥|哥哥|弟弟|爷爷|父亲|爸爸|师兄|师弟|少爷|公子|王爷|男的';
+const CHARACTER_TITLE = `${FEMALE_TITLE}|${MALE_TITLE}`;
+const FEMALE_ROLE = new RegExp(`^(?:她|${FEMALE_TITLE})$`);
+const SURNAME = '(?:欧阳|司马|上官|诸葛|东方|皇甫|慕容|令狐|南宫|独孤|公孙|长孙|司徒|端木|闻人|夏侯|百里|轩辕|宇文|[赵钱孙李周吴郑王冯陈卫蒋沈韩杨朱秦许何吕张孔曹严华金魏陶姜谢柏窦章苏潘葛范彭鲁韦马苗方俞任袁柳唐薛雷贺倪汤罗郝安常傅顾孟穆萧尹姚邵汪毛戴宋庞熊舒项祝董梁杜阮季贾江颜郭梅盛林徐钟卢高夏蔡田胡凌霍虞万莫房裘解宗丁邓洪左石崔程邢裴陆荣翁荀于甄封段焦黎白蒲桂牛温庄柴向关岳蓝闵辛纪连易叶池乔谭翟聂简宁尚瞿景闻时余战楚冷夜洛墨云龙厉])';
+const NAME = `${SURNAME}[\\p{Script=Han}]{1,2}?`;
+const PERSON_PREFIX = '(?:这位|那位|这个|那个|一位|一个|一名)';
+const SPEAKER = `${PERSON_PREFIX}?(?<speaker>他(?!们)|她(?!们)|(?<beforeTitle>${CHARACTER_TITLE})(?<introduced>${NAME})|(?<name>${NAME}|${SURNAME})?(?<title>${CHARACTER_TITLE})|${NAME})`;
+const ADDRESSEE = `(?:对着|望着|看着|盯着|对|向|冲|朝)(?:身旁的|身边的|眼前的|面前的|${PERSON_PREFIX})?(?:他|她|众人|大家|对方|${CHARACTER_TITLE}|${NAME})`;
+const ACTION = '(?:点头|点了点头|摇头|摇了摇头|转身|抬头|微笑|笑了笑|叹了口气|叹了一声|皱了皱眉)';
+const MANNER = '(?:开口|笑着|哭着|[低轻柔沉大小高冷]声(?:地)?|淡淡地|平静地|缓缓地|连忙|接着|终于|先|又|才|便|就|也|却|仍|还|笑|忙)';
+const SPEECH = '(?:开口说道|开口|道|(?:说|问|答|回|叫|喊|讲|念|低语)(?:道|着)?|(?:喝|骂|叹|吼|笑)道|回答(?:道)?|反问(?:道)?|追问(?:道)?|解释(?:道)?|提醒(?:道)?|打断(?:道)?|补充(?:道)?|嘀咕(?:道)?|喃喃(?:道)?)';
+const HINT_BREAK = '[。！？!?；;，,\\r\\n]';
+const HINT_START = `(?:^|${HINT_BREAK})[ \\t　]*`;
+const GENDER_HINT = new RegExp([
+  `${HINT_START}(?<described>${NAME})是(?:一?[位个名])?(?:年轻|年迈|中年|漂亮|俊俏|温柔|普通)?(?:(?:${NAME}|${CHARACTER_TITLE}|他|她)的)?(?<description>${CHARACTER_TITLE})(?=${HINT_BREAK}|$)`,
+  `${HINT_START}(?<pronoun>他|她)(?:叫(?:作|做)?|名叫|名为|本名是)(?<introduced>${NAME})(?=${HINT_BREAK}|$)`,
+  `${HINT_START}(?<titled>${NAME})(?<title>先生|女士|小姐|夫人)(?=${HINT_BREAK}|${MANNER}|${SPEECH}|$)`,
+].join('|'), 'gu');
+const TAG_START = `^\\s*(?:(?:于是|随后|接着|这时|这时候|只听|而后|然后)\\s*[，,]?\\s*)?${SPEAKER}\\s*(?:(?:${ADDRESSEE}|${ACTION})\\s*[，,]?\\s*)?(?:${MANNER}\\s*){0,3}`;
+const LEADING_TAG = new RegExp(`${TAG_START}${SPEECH}\\s*[，,：:]$`, 'u');
+const TRAILING_TAG = new RegExp(`${TAG_START}${SPEECH}(?!\\s*[：:])(?=$|[，,。！？!?；;\\s])`, 'u');
+const SCRIPT_TAG = new RegExp(`^\\s*${SPEAKER}\\s*[：:]$`, 'u');
+
+function characterGenders(text) {
+  const genders = new Map();
+  function collect(narration) {
+    for (const { groups } of narration.matchAll(GENDER_HINT)) {
+      const character = groups.described || groups.introduced || groups.titled;
+      const gender = FEMALE_ROLE.test(groups.description || groups.pronoun || groups.title) ? 'female' : 'male';
+      genders.set(character, genders.has(character) && genders.get(character) !== gender ? null : gender);
+    }
+  }
+
+  let cursor = 0;
+  for (const quote of text.matchAll(DIALOGUE)) {
+    collect(text.slice(cursor, quote.index));
+    cursor = quote.index + quote[0].length;
+  }
+  collect(text.slice(cursor));
+  return genders;
+}
+
+function speakerOf(before, after, genders) {
+  const lead = before.trimEnd().split(SENTENCE_BREAK).at(-1).trim();
+  const lastClause = lead.slice(0, -1).split(/[，,]/).at(-1) + (lead.at(-1) || '');
+  const tail = after.trimStart().split(SENTENCE_BREAK, 1)[0];
+  // “甲。”她说：“乙。”中的提示属于乙。两个引号之间的下一句旁白不能给甲定音色。
+  const trailing = TRAILING_TAG.exec(tail);
+  const tag = LEADING_TAG.exec(lead) || SCRIPT_TAG.exec(lead)
+    || LEADING_TAG.exec(lastClause) || SCRIPT_TAG.exec(lastClause) || trailing;
+  if (!tag) return null;
+
+  const { speaker, name, title, introduced, beforeTitle } = tag.groups;
+  const person = name || introduced || speaker;
+  const honorific = title || beforeTitle;
+  let gender = genders.get(person);
+  if (honorific || speaker === '他' || speaker === '她') {
+    gender = FEMALE_ROLE.test(honorific || speaker) ? 'female' : 'male';
+  }
+  if (!gender) return { person, voice: ROLE_VOICES.narrator };
+  const variant = (honorific && !name && !introduced) || speaker === '他' || speaker === '她'
+    ? 0
+    : Array.from(person).reduce((sum, char) => sum + char.codePointAt(0), 0) % 2;
+  return { person, gender, voice: ROLE_VOICES[gender][variant] };
+}
+
+function chapterDialogue(text, genders) {
+  const quotes = Array.from(text.matchAll(DIALOGUE), match => ({ start: match.index, end: match.index + match[0].length }));
+  for (const [index, quote] of quotes.entries()) {
+    const before = text.slice(Math.max(quotes[index - 1]?.end ?? 0, quote.start - 100), quote.start);
+    const after = text.slice(quote.end, Math.min(quotes[index + 1]?.start ?? text.length, quote.end + 100));
+    quote.speaker = speakerOf(before, after, genders);
+    quote.continuous = !before.trim();
+  }
+
+  // 只有已确认的两人交谈、且后面的说话标签也符合轮次时，才补齐中间省略的标签。
+  for (let index = 2; index < quotes.length - 1; index++) {
+    const first = quotes[index - 2].speaker;
+    const second = quotes[index - 1].speaker;
+    if (quotes[index].speaker || !quotes[index].continuous || !first?.gender || !second?.gender || first.person === second.person) continue;
+    let next = index + 1;
+    while (next < quotes.length && next - index <= 4 && !quotes[next].speaker && quotes[next].continuous) next++;
+    const anchor = quotes[next]?.speaker;
+    const expected = (next - index) % 2 ? second : first;
+    if (next - index > 4 || anchor?.person !== expected.person || anchor.gender !== expected.gender) continue;
+    for (let position = index; position < next; position++) {
+      quotes[position].speaker = (position - index) % 2 ? second : first;
+    }
+    index = next;
+  }
+  return quotes;
+}
+
+function dialogueSegments(text, quotes, start = 0, end = text.length) {
+  const segments = [];
+  let cursor = start;
+  function append(from, to, voice) {
+    const words = text.slice(from, to).trim();
+    if (!words) return;
+    const previous = segments.at(-1);
+    if (previous?.voice === voice && previous.text.length + words.length < 360) {
+      previous.text += `\n${words}`;
+    } else {
+      segments.push({ text: words, voice });
+    }
+  }
+
+  for (let index = findChunkIndexAt(quotes, start); index >= 0 && index < quotes.length; index++) {
+    const quote = quotes[index];
+    if (quote.start >= end) break;
+    if (quote.end <= start || !quote.speaker?.gender) continue;
+    const dialogueStart = Math.max(cursor, quote.start);
+    append(cursor, dialogueStart, ROLE_VOICES.narrator);
+    cursor = Math.min(end, quote.end);
+    append(dialogueStart, cursor, quote.speaker.voice);
+  }
+  append(cursor, end, ROLE_VOICES.narrator);
+  return segments.length ? segments : [{ text: '', voice: ROLE_VOICES.narrator }];
+}
+
 export function segmentMultiRole(text) {
-  const quoteRe = /([“「『"][^”」』"\n]{2,260}[”」』"])/g;
-  const rawParts = [];
-  let lastIndex = 0;
-  let match;
-  let maleToggle = 0;
-  let femaleToggle = 0;
-
-  while ((match = quoteRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      const narr = text.slice(lastIndex, match.index).trim();
-      if (narr) rawParts.push({ text: narr, voice: ROLE_VOICES.narrator });
-    }
-    const quote = match[0].trim();
-    const rawBefore = text.slice(Math.max(0, match.index - 28), match.index);
-    const before = rawBefore.split(/[”」』"\n]/).pop() || '';
-    const rawAfter = text.slice(match.index + match[0].length, match.index + match[0].length + 24);
-    const after = rawAfter.split(/[“「『"\n]/)[0] || '';
-
-    const leadIsCue = /[，,：:]$/.test(before.trim());
-    const afterIsOwnTag = after.trim().length > 0 && !/[，,：:]$/.test(after.trim());
-    const primary = leadIsCue ? before : afterIsOwnTag ? after : `${before} ${after}`;
-
-    let voice;
-    const primaryFemale = FEMALE_CUE.test(primary);
-    const primaryMale = MALE_CUE.test(primary);
-    if (primaryFemale && !primaryMale) {
-      voice = femaleToggle++ % 2 === 0 ? ROLE_VOICES.femaleA : ROLE_VOICES.femaleB;
-    } else if (primaryMale && !primaryFemale) {
-      voice = maleToggle++ % 2 === 0 ? ROLE_VOICES.maleA : ROLE_VOICES.maleB;
-    } else if (FEMALE_CUE.test(`${before} ${after}`) && !MALE_CUE.test(`${before} ${after}`)) {
-      voice = femaleToggle++ % 2 === 0 ? ROLE_VOICES.femaleA : ROLE_VOICES.femaleB;
-    } else {
-      voice = maleToggle++ % 2 === 0 ? ROLE_VOICES.maleA : ROLE_VOICES.maleB;
-    }
-    rawParts.push({ text: quote, voice });
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < text.length) {
-    const tail = text.slice(lastIndex).trim();
-    if (tail) rawParts.push({ text: tail, voice: ROLE_VOICES.narrator });
-  }
-
-  if (!rawParts.length) {
-    return [{ text: text.trim(), voice: ROLE_VOICES.narrator }];
-  }
-
-  const merged = [];
-  for (const part of rawParts) {
-    const prev = merged[merged.length - 1];
-    if (prev && prev.voice === part.voice && prev.text.length + part.text.length < 360) {
-      prev.text = `${prev.text}\n${part.text}`;
-    } else {
-      merged.push({ ...part });
-    }
-  }
-  return merged;
+  return dialogueSegments(text, chapterDialogue(text, characterGenders(text)));
 }
 
 // 精确解析 MP3 帧时长（兼容 Edge-TTS MPEG-2 24kHz 48kbps 及常见 MPEG-1/2 Layer III），
@@ -435,10 +497,10 @@ export function getVoiceDisplayName(voiceId) {
   return found ? found.name : voiceId;
 }
 
-function buildTtsRequestBody(text, settings) {
+function buildTtsRequestBody(text, settings, roleSegments) {
   const voice = getActiveVoice(settings);
   if (voice === MULTI_ROLE_ID) {
-    const segments = segmentMultiRole(text);
+    const segments = roleSegments ?? segmentMultiRole(text);
     if (segments.length > 1) {
       return {
         model: 'tts-1',
@@ -465,8 +527,8 @@ function buildTtsRequestBody(text, settings) {
   };
 }
 
-async function requestSpeech(endpoint, text, settings, headers, signal) {
-  const body = buildTtsRequestBody(text, settings);
+async function requestSpeech(endpoint, text, settings, headers, signal, roleSegments) {
+  const body = buildTtsRequestBody(text, settings, roleSegments);
   const send = payload => fetch(endpoint, { method: 'POST', headers, signal, body: JSON.stringify(payload) });
   const response = await send(body);
   if (!settings.apiUrl?.trim() || getActiveVoice(settings) !== MULTI_ROLE_ID || ![400, 422].includes(response.status)) {
@@ -482,7 +544,7 @@ export async function testTtsEndpoint(settings) {
   if (settings.apiKey?.trim()) headers.Authorization = `Bearer ${settings.apiKey.trim()}`;
 
   const sampleText = getActiveVoice(settings) === MULTI_ROLE_ID
-    ? '夜色渐深，老周推开了门。“今天有你的新信。”她笑着接过信纸。'
+    ? '夜色渐深，老周推开了门。他说：“今天有你的新信。”她答道：“谢谢你。”'
     : '语音连接成功，祝你听书愉快。';
 
   const controller = new AbortController();
@@ -510,6 +572,7 @@ export class TtsController {
     this.loading = false;
     this.bookId = '';
     this.bookTitle = '';
+    this.roleContext = null;
     this.chunks = [];
     this.chunkIndex = -1;
     this.sessionToken = 0;
@@ -718,6 +781,7 @@ export class TtsController {
   async start(bookId, bookTitle, text, chapters, startOffset, resumeAudioTime = 0) {
     this.bookId = bookId;
     this.bookTitle = bookTitle;
+    this.roleContext = { text, chapters, genders: null, chapterIndex: -1, quotes: [] };
     this.chunks = buildReadingChunks(
       text,
       chapters,
@@ -815,6 +879,7 @@ export class TtsController {
     this.#clearAllCaches();
     this.#releaseWakeLock();
     this.chunks = [];
+    this.roleContext = null;
     this.chunkIndex = -1;
     this.#clearMediaSession();
     this.cb.onHighlight?.(null);
@@ -1105,6 +1170,21 @@ export class TtsController {
     }
   }
 
+  #roleSegmentsForChunk(chunk) {
+    const context = this.roleContext;
+    if (!context) return undefined;
+    if (context.chapterIndex !== chunk.chapterIndex) {
+      const start = context.chapters[chunk.chapterIndex].start;
+      const end = context.chapters[chunk.chapterIndex + 1]?.start ?? context.text.length;
+      context.genders ??= characterGenders(context.text);
+      context.chapterText = context.text.slice(start, end);
+      context.chapterStart = start;
+      context.quotes = chapterDialogue(context.chapterText, context.genders);
+      context.chapterIndex = chunk.chapterIndex;
+    }
+    return dialogueSegments(context.chapterText, context.quotes, chunk.start - context.chapterStart, chunk.end - context.chapterStart);
+  }
+
   #ensureChunkBytes(index) {
     const existing = this.rawCache.get(index);
     if (existing) return existing.promise;
@@ -1119,7 +1199,8 @@ export class TtsController {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 35000);
       try {
-        const response = await requestSpeech(endpoint, chunk.text, this.settings, headers, controller.signal);
+        const roleSegments = getActiveVoice(this.settings) === MULTI_ROLE_ID ? this.#roleSegmentsForChunk(chunk) : undefined;
+        const response = await requestSpeech(endpoint, chunk.text, this.settings, headers, controller.signal, roleSegments);
         if (!response.ok) {
           const detail = await response.text().catch(() => '');
           throw new Error(`HTTP ${response.status}${detail ? ` ${detail.slice(0, 60)}` : ''}`);
