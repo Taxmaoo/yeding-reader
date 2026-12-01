@@ -2,22 +2,22 @@
 
 const SCOPE = new URL(self.registration.scope);
 // 发布静态资源的任何变更时递增版本号；不同部署目录互不清理缓存。
-const VERSION = '1.0.4';
+const VERSION = '1.0.5';
 const CACHE_PREFIX = `yeding-reader:${encodeURIComponent(SCOPE.href)}:`;
 const CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 const STATIC_URLS = new Set([
   './',
-  'styles.css?v=1.0.4',
-  'app.mjs?v=1.0.4',
-  'reader-core.mjs?v=1.0.4',
-  'storage.mjs?v=1.0.4',
-  'tts.mjs?v=1.0.4',
-  'sync.mjs?v=1.0.4',
-  'download.mjs?v=1.0.4',
-  'manifest.webmanifest?v=1.0.4',
-  'icon-192.png',
-  'icon-512.png',
-  'apple-touch-icon.png',
+  'styles.css?v=1.0.5',
+  'app.mjs?v=1.0.5',
+  'reader-core.mjs?v=1.0.5',
+  'storage.mjs?v=1.0.5',
+  'tts.mjs?v=1.0.5',
+  'sync.mjs?v=1.0.5',
+  'download.mjs?v=1.0.5',
+  'manifest.webmanifest?v=1.0.5',
+  'icon-192.png?v=1.0.5',
+  'icon-512.png?v=1.0.5',
+  'apple-touch-icon.png?v=1.0.5',
 ].map((path) => new URL(path, SCOPE).href));
 const ENTRY_URL = new URL('index.html', SCOPE);
 

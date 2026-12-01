@@ -480,7 +480,7 @@ export async function exportLibraryBackup(books, readText) {
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `小说阅读与听书-整库备份-${dateStr}.${ext}`;
+  link.download = `苹果小说-整库备份-${dateStr}.${ext}`;
   document.body.append(link);
   link.click();
   link.remove();

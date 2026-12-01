@@ -1,21 +1,21 @@
-import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.4';
+import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.5';
 import {
   listBooks, listTextIds, readText, saveBook, addBook, putBook, deleteBook,
   saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows, publishDownloadedBook,
-} from './storage.mjs?v=1.0.4';
+} from './storage.mjs?v=1.0.5';
 import {
   TtsController, EDGE_VOICES, SLEEP_OPTIONS,
   testTtsEndpoint, resolveApiEndpoint, loadLastListened, saveLastListened,
-} from './tts.mjs?v=1.0.4';
+} from './tts.mjs?v=1.0.5';
 import {
   generateSyncKey, validateSyncKey, loadSyncKey, saveSyncKey, loadLastSyncTime,
   markLocalDeleted, clearLocalDeleted, checkCloudStatus, pushBookMeta,
   uploadBookFull, recoverBookFromCloud, syncAllBooks, scheduleMetaSync, flushMetaSync,
   exportLibraryBackup, importLibraryBackup,
-} from './sync.mjs?v=1.0.4';
-import { setupDownload, openUpdateForBook, isDownloadBusy } from './download.mjs?v=1.0.4';
+} from './sync.mjs?v=1.0.5';
+import { setupDownload, openUpdateForBook, isDownloadBusy } from './download.mjs?v=1.0.5';
 
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');
@@ -1329,7 +1329,7 @@ function stepListenChapter(delta) {
 function renderListenView(state) {
   if (!listenViewOpen || !tts.active) return;
   const book = findListeningBook();
-  const title = book?.title || tts.bookTitle || '小说阅读与听书';
+  const title = book?.title || tts.bookTitle || '苹果小说';
   const tone = getBookTone(tts.bookId);
   const cover = $('listenCover');
   cover.textContent = Array.from(title)[0] || '书';
