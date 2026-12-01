@@ -1913,7 +1913,7 @@ function normalizeTtsSegments(segments, defaultVoice, defaultSpeed) {
     .filter(s => s.text.length > 0);
 }
 
-async function synthesizeSegments(segments, defaultVoice, defaultSpeed) {
+async function synthesizeSegments(segments, defaultVoice, defaultSpeed, synthesize = synthesizeEdgeTts, concurrency = 3) {
   const valid = normalizeTtsSegments(segments, defaultVoice, defaultSpeed);
   if (!valid.length) throw new Error('segments 不能为空');
 
@@ -1923,13 +1923,13 @@ async function synthesizeSegments(segments, defaultVoice, defaultSpeed) {
   // 限制最多 3 路并发合成，按顺序拼接同规格 48kbps MP3 帧，实现多角色零缝隙连播
   const results = new Array(valid.length);
   let cursor = 0;
-  const workerCount = Math.min(3, valid.length);
+  const workerCount = Math.min(concurrency, valid.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (cursor < valid.length) {
         const idx = cursor++;
         const seg = valid[idx];
-        results[idx] = await synthesizeEdgeTts(seg.text, seg.voice, seg.speed);
+        results[idx] = await synthesize(seg.text, seg.voice, seg.speed);
       }
     }),
   );
@@ -1946,6 +1946,122 @@ async function synthesizeSegments(segments, defaultVoice, defaultSpeed) {
 
 function azureBackupConfigured(env) {
   return Boolean(env?.AZURE_SPEECH_KEY && env?.TTS_BACKUP_ACCESS_KEY && /^[a-z0-9]+$/.test(env?.AZURE_SPEECH_REGION || ''));
+}
+
+const SPEECHIFY_VOICES = new Map([
+  ['zh-CN-YunjianNeural', 'yanchuan'],
+  ['zh-CN-YunxiNeural', 'xubai'],
+  ['zh-CN-YunyangNeural', 'yanchuan'],
+  ['zh-CN-YunxiaNeural', 'xubai'],
+  ['zh-CN-XiaoxiaoNeural', 'tinglan'],
+  ['zh-CN-XiaoyiNeural', 'nanxu'],
+  ['zh-CN-liaoning-XiaobeiNeural', 'nanxu'],
+]);
+
+function speechifyMp3Frames(bytes) {
+  let offset = 0;
+  if (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    offset = 10 + ((bytes[6] & 127) << 21) + ((bytes[7] & 127) << 14) + ((bytes[8] & 127) << 7) + (bytes[9] & 127);
+    if (bytes[3] === 4 && (bytes[5] & 0x10)) offset += 10;
+  }
+  const start = offset;
+  const end = bytes.length >= 128 && bytes[bytes.length - 128] === 0x54 && bytes[bytes.length - 127] === 0x41
+    && bytes[bytes.length - 126] === 0x47 ? bytes.length - 128 : bytes.length;
+  const bitrates = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+  let first = start;
+  while (offset + 4 <= end) {
+    // MPEG-2 Layer III，24 kHz 单声道。不同码率的帧可放进同一轨。
+    if (bytes[offset] !== 0xff || (bytes[offset + 1] & 0xfe) !== 0xf2
+        || (bytes[offset + 2] & 0x0c) !== 0x04 || (bytes[offset + 3] & 0xc0) !== 0xc0) break;
+    const rate = bitrates[bytes[offset + 2] >> 4];
+    if (!rate) break;
+    const length = 3 * rate + ((bytes[offset + 2] >> 1) & 1);
+    if (offset + length > end) break;
+    // MP3 流的首帧可能含时长索引，拼接后需要由播放器重新计算总时长。
+    if (offset === start) {
+      const tagOffset = offset + 4 + ((bytes[offset + 1] & 1) ? 0 : 2) + 9;
+      const tag = String.fromCharCode(...bytes.subarray(tagOffset, tagOffset + 4));
+      if (tag === 'Xing' || tag === 'Info') first += length;
+    }
+    offset += length;
+  }
+  if (offset !== end || offset <= first) {
+    const error = new Error('免费语音服务返回了不完整或不兼容的 MP3');
+    error.name = 'SpeechifyAudioFormatError';
+    throw error;
+  }
+  return bytes.subarray(first, end);
+}
+
+async function synthesizeSpeechify(text, voice, speed, key, signal) {
+  const rate = Number(speed ?? 1);
+  const escaped = escapeXml(text);
+  const input = rate === 1 ? `<speak>${escaped}</speak>` : `<speak><prosody rate='${speedToRate(rate)}'>${escaped}</prosody></speak>`;
+  const send = () => fetch('https://api.speechify.ai/v1/audio/stream', {
+    method: 'POST',
+    redirect: 'manual',
+    signal,
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+    body: JSON.stringify({
+      input,
+      voice_id: SPEECHIFY_VOICES.get(voice) || 'yanchuan',
+      language: 'zh-CN',
+      model: 'simba-3.5',
+      output_format: 'mp3_24000_64',
+    }),
+  });
+  let response = await send();
+  if (response.status === 429) {
+    const retryAfter = response.headers.get('Retry-After');
+    const seconds = retryAfter === null ? 1 : Number(retryAfter);
+    const retryDelay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+    if (retryDelay >= 0 && retryDelay <= 3000) {
+      await response.body?.cancel().catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, Math.max(250, retryDelay)));
+      if (signal.aborted) throw signal.reason;
+      response = await send();
+    }
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    const error = new Error('免费语音服务暂时不可用');
+    error.providerStatus = response.status;
+    throw error;
+  }
+  return speechifyMp3Frames(new Uint8Array(await response.arrayBuffer()));
+}
+
+async function handleFreeTtsBackup(request, env) {
+  const headers = { ...corsHeaders(), 'Cache-Control': 'no-store' };
+  const key = env?.SPEECHIFY_API_KEY?.trim();
+  if (!key) return Response.json({ error: '本站免费备用未开通' }, { status: 503, headers });
+  if (!/^sk_[A-Za-z0-9_-]{24,}$/.test(key)) return Response.json({ error: '免费备用的服务器密钥格式无效' }, { status: 503, headers });
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== 'object') return Response.json({ error: '语音请求格式无效' }, { status: 400, headers });
+  const entries = Array.isArray(body.segments) && body.segments.length ? body.segments : [{ text: body.input || body.text }];
+  const segments = normalizeTtsSegments(entries, body.voice, body.speed);
+  const size = segments.reduce((sum, part) => sum + part.text.length, 0);
+  if (!size || size > 1000 || segments.length > 64) {
+    return Response.json({ error: '免费备用单次支持 1 至 1000 字、最多 64 个音色片段' }, { status: 400, headers });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 16000);
+  try {
+    const audio = await synthesizeSegments(segments, body.voice, body.speed, (text, voice, speed) =>
+      synthesizeSpeechify(text, voice, speed, key, controller.signal), 1);
+    return new Response(audio, { headers: { ...headers, 'Content-Type': 'audio/mpeg' } });
+  } catch (error) {
+    if (error.providerStatus === 429 || error.providerStatus === 402) {
+      return Response.json({ error: '免费备用额度暂不可用' }, { status: 429, headers });
+    }
+    const reason = error.providerStatus ? `上游 HTTP ${error.providerStatus}`
+      : error.name === 'SpeechifyAudioFormatError' ? '音频格式不兼容'
+      : controller.signal.aborted ? '合成超时' : '上游连接失败';
+    return Response.json({ error: `免费备用合成失败（${reason}）` }, { status: 502, headers });
+  } finally {
+    controller.abort();
+    clearTimeout(timer);
+  }
 }
 
 async function handleTtsBackup(request, env) {
@@ -1974,7 +2090,7 @@ async function handleTtsBackup(request, env) {
   try {
     const audio = await fetch(`https://${env.AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1`, {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(16000),
       headers: {
         'Ocp-Apim-Subscription-Key': env.AZURE_SPEECH_KEY,
@@ -2004,7 +2120,7 @@ export default {
 
     if (url.pathname === '/health') {
       return Response.json(
-        { ok: true, engine: 'cloudflare-edge-tts', version: 'v4', multiRole: true, cloudVault: Boolean(env?.DB), ttsBackup: azureBackupConfigured(env) },
+        { ok: true, engine: 'cloudflare-edge-tts', version: 'v4', multiRole: true, cloudVault: Boolean(env?.DB), ttsBackup: azureBackupConfigured(env), ttsFreeBackup: Boolean(env?.SPEECHIFY_API_KEY) },
         { headers: corsHeaders() },
       );
     }
@@ -2019,6 +2135,7 @@ export default {
     }
 
     if (url.pathname === '/api/tts/backup' && request.method === 'POST') return handleTtsBackup(request, env);
+    if (url.pathname === '/api/tts/free-backup' && request.method === 'POST') return handleFreeTtsBackup(request, env);
 
     if ((url.pathname === '/v1/audio/speech' || url.pathname === '/api/tts') && request.method === 'POST') {
       if (env?.API_KEY) {
