@@ -5,6 +5,7 @@
 
 const SETTINGS_KEY = 'yeding-tts-settings-v1';
 const LAST_LISTENED_KEY = 'yeding-tts-last-listened-v1';
+const ROLE_VOICES_KEY = 'yeding-tts-role-voices-v1:';
 
 export const MULTI_ROLE_ID = 'multi-role';
 
@@ -121,6 +122,29 @@ const ROLE_VOICES = Object.freeze({
   female: ['zh-CN-XiaoxiaoNeural', 'zh-CN-XiaoyiNeural'],
 });
 
+function isRoleVoice(value) {
+  return value === 'male' || value === 'female';
+}
+
+export function loadRoleVoiceOverrides(bookId) {
+  try {
+    const stored = JSON.parse(localStorage.getItem(ROLE_VOICES_KEY + bookId) || '{}');
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return new Map();
+    return new Map(Object.entries(stored).filter(([name, mode]) => name && isRoleVoice(mode)));
+  } catch {
+    return new Map();
+  }
+}
+
+export function clearRoleVoiceOverrides(bookId) {
+  try { localStorage.removeItem(ROLE_VOICES_KEY + bookId); } catch {}
+}
+
+function characterVoice(person, gender, firstVoice = false) {
+  const variant = firstVoice ? 0 : Array.from(person).reduce((sum, char) => sum + char.codePointAt(0), 0) % 2;
+  return ROLE_VOICES[gender][variant];
+}
+
 // 先从旁白采集明确的人物线索，再按整章判断对白归属。职业和语气都不能决定性别。
 const DIALOGUE = /“[^“”]*”|「[^「」]*」|『[^『』]*』|"[^"]*"/g;
 const SENTENCE_BREAK = /[。！？!?；;\r\n]/;
@@ -180,15 +204,15 @@ function speakerOf(before, after, genders) {
   const { speaker, name, title, introduced, beforeTitle } = tag.groups;
   const person = name || introduced || speaker;
   const honorific = title || beforeTitle;
+  const pronoun = speaker === '他' || speaker === '她';
+  // 只允许纠正明确姓名，避免把不同人物共用的代词、称呼或单独姓氏绑到同一个音色。
+  const named = Boolean(introduced || (name && Array.from(name).length > 1) || (!honorific && !pronoun));
   let gender = genders.get(person);
-  if (honorific || speaker === '他' || speaker === '她') {
+  if (honorific || pronoun) {
     gender = FEMALE_ROLE.test(honorific || speaker) ? 'female' : 'male';
   }
-  if (!gender) return { person, voice: ROLE_VOICES.narrator };
-  const variant = (honorific && !name && !introduced) || speaker === '他' || speaker === '她'
-    ? 0
-    : Array.from(person).reduce((sum, char) => sum + char.codePointAt(0), 0) % 2;
-  return { person, gender, voice: ROLE_VOICES[gender][variant] };
+  const voice = gender ? characterVoice(person, gender, pronoun || Boolean(honorific && !name && !introduced)) : ROLE_VOICES.narrator;
+  return { person, named, gender, voice };
 }
 
 function chapterDialogue(text, genders) {
@@ -218,7 +242,7 @@ function chapterDialogue(text, genders) {
   return quotes;
 }
 
-function dialogueSegments(text, quotes, start = 0, end = text.length) {
+function dialogueSegments(text, quotes, start = 0, end = text.length, overrides) {
   const segments = [];
   let cursor = start;
   function append(from, to, voice) {
@@ -235,18 +259,22 @@ function dialogueSegments(text, quotes, start = 0, end = text.length) {
   for (let index = findChunkIndexAt(quotes, start); index >= 0 && index < quotes.length; index++) {
     const quote = quotes[index];
     if (quote.start >= end) break;
-    if (quote.end <= start || !quote.speaker?.gender) continue;
+    const speaker = quote.speaker;
+    if (quote.end <= start || !speaker) continue;
+    const override = speaker.named && overrides?.get(speaker.person);
+    if (!speaker.gender && !isRoleVoice(override)) continue;
+    const voice = isRoleVoice(override) ? characterVoice(speaker.person, override) : speaker.voice;
     const dialogueStart = Math.max(cursor, quote.start);
     append(cursor, dialogueStart, ROLE_VOICES.narrator);
     cursor = Math.min(end, quote.end);
-    append(dialogueStart, cursor, quote.speaker.voice);
+    append(dialogueStart, cursor, voice);
   }
   append(cursor, end, ROLE_VOICES.narrator);
   return segments.length ? segments : [{ text: '', voice: ROLE_VOICES.narrator }];
 }
 
-export function segmentMultiRole(text) {
-  return dialogueSegments(text, chapterDialogue(text, characterGenders(text)));
+export function segmentMultiRole(text, overrides) {
+  return dialogueSegments(text, chapterDialogue(text, characterGenders(text)), 0, text.length, overrides);
 }
 
 // 精确解析 MP3 帧时长（兼容 Edge-TTS MPEG-2 24kHz 48kbps 及常见 MPEG-1/2 Layer III），
@@ -803,18 +831,7 @@ export class TtsController {
       prevWebVoice !== this.settings.webVoice;
 
     if (sourceChanged) {
-      this.#clearAllCaches();
-      if (this.active && this.chunkIndex >= 0) {
-        const shouldResume = this.playing || this.loading;
-        if (shouldResume && this.settings.engine === 'api') {
-          // 保持静音保活而不是 audio.load() 释放会话，防止 iPhone 切音色触发 NotAllowedError
-          this.#enterSilentKeepAlive();
-          this.#playFromChunk(this.chunkIndex, { fromUser: true, fastStart: true });
-        } else {
-          this.#stopCurrentPlayback();
-          if (shouldResume) this.#playFromChunk(this.chunkIndex, { fromUser: true, fastStart: true });
-        }
-      }
+      this.#refreshVoice();
     } else if (this.active) {
       if (this.settings.engine === 'api') {
         this.#applyPlaybackRate();
@@ -862,6 +879,69 @@ export class TtsController {
     return this.chunks[this.chunkIndex] ?? null;
   }
 
+  getRoleVoiceCandidates() {
+    const chunk = this.getCurrentChunk();
+    if (!chunk || !this.roleContext) return { nearby: [], chapter: [] };
+    const context = this.#chapterRoleContext(chunk.chapterIndex);
+    const previous = this.chunks[this.chunkIndex - 1];
+    const currentNames = new Set();
+    const previousNames = new Set();
+    const chapterNames = new Set();
+    const collectPrevious = (speaker, from, to) => {
+      if (from < previous.end && to > previous.start) previousNames.add(speaker.person);
+    };
+    for (const { speaker, start, end } of context.quotes) {
+      if (!speaker?.named) continue;
+      const name = speaker.person;
+      const from = start + context.chapterStart;
+      const to = end + context.chapterStart;
+      chapterNames.add(name);
+      if (from < chunk.end && to > chunk.start) currentNames.add(name);
+      if (previous?.chapterIndex === chunk.chapterIndex) collectPrevious(speaker, from, to);
+    }
+    if (previous && previous.chapterIndex !== chunk.chapterIndex) {
+      const previousContext = this.#chapterRoleContext(previous.chapterIndex);
+      for (const { speaker, start, end } of previousContext.quotes) {
+        if (speaker?.named) collectPrevious(speaker, start + previousContext.chapterStart, end + previousContext.chapterStart);
+      }
+    }
+    return { nearby: Array.from(new Set([...currentNames, ...previousNames])), chapter: Array.from(chapterNames) };
+  }
+
+  setRoleVoiceOverride(bookId, name, mode) {
+    if (!name || (mode !== '' && !isRoleVoice(mode))) throw new TypeError('Invalid character voice');
+    const overrides = loadRoleVoiceOverrides(bookId);
+    if ((overrides.get(name) || '') === mode) return overrides;
+    if (isRoleVoice(mode)) overrides.set(name, mode);
+    else overrides.delete(name);
+
+    const key = ROLE_VOICES_KEY + bookId;
+    if (overrides.size) localStorage.setItem(key, JSON.stringify(Object.fromEntries(overrides)));
+    else localStorage.removeItem(key);
+
+    if (this.roleContext && this.bookId === bookId) {
+      this.roleContext.overrides = overrides;
+      if (this.settings.engine === 'api' && getActiveVoice(this.settings) === MULTI_ROLE_ID) {
+        this.#refreshVoice(true);
+        this.#emitState();
+      }
+    }
+    return overrides;
+  }
+
+  #refreshVoice(keepBackup = false) {
+    this.#clearAllCaches(keepBackup);
+    if (!this.active || this.chunkIndex < 0) return;
+    const shouldResume = this.playing || this.loading;
+    if (shouldResume && this.settings.engine === 'api') {
+      // 切换音色时保留 iPhone 当前的音频会话。
+      this.#enterSilentKeepAlive();
+    } else {
+      this.#stopCurrentPlayback();
+    }
+    if (shouldResume) this.#playFromChunk(this.chunkIndex, { fromUser: true, fastStart: true });
+  }
+
   // 返回当前段落内部的相对秒数（即使处于多段拼轨中也能精准扣除前面段时长）
   getCurrentAudioTime() {
     if (this.settings.engine !== 'api' || this.inKeepAlive || !this.track) return 0;
@@ -878,7 +958,7 @@ export class TtsController {
   async start(bookId, bookTitle, text, chapters, startOffset, resumeAudioTime = 0) {
     this.bookId = bookId;
     this.bookTitle = bookTitle;
-    this.roleContext = { text, chapters, genders: null, chapterIndex: -1, quotes: [] };
+    this.roleContext = { text, chapters, genders: null, chapterIndex: -1, quotes: [], overrides: loadRoleVoiceOverrides(bookId) };
     this.chunks = buildReadingChunks(
       text,
       chapters,
@@ -1327,19 +1407,25 @@ export class TtsController {
     }
   }
 
-  #roleSegmentsForChunk(chunk) {
+  #chapterRoleContext(chapterIndex) {
     const context = this.roleContext;
-    if (!context) return undefined;
-    if (context.chapterIndex !== chunk.chapterIndex) {
-      const start = context.chapters[chunk.chapterIndex].start;
-      const end = context.chapters[chunk.chapterIndex + 1]?.start ?? context.text.length;
+    if (context.chapterIndex !== chapterIndex) {
+      const start = context.chapters[chapterIndex].start;
+      const end = context.chapters[chapterIndex + 1]?.start ?? context.text.length;
       context.genders ??= characterGenders(context.text);
       context.chapterText = context.text.slice(start, end);
       context.chapterStart = start;
       context.quotes = chapterDialogue(context.chapterText, context.genders);
-      context.chapterIndex = chunk.chapterIndex;
+      context.chapterIndex = chapterIndex;
     }
-    return dialogueSegments(context.chapterText, context.quotes, chunk.start - context.chapterStart, chunk.end - context.chapterStart);
+    return context;
+  }
+
+  #roleSegmentsForChunk(chunk) {
+    if (!this.roleContext) return undefined;
+    const context = this.#chapterRoleContext(chunk.chapterIndex);
+    return dialogueSegments(context.chapterText, context.quotes, chunk.start - context.chapterStart,
+      chunk.end - context.chapterStart, context.overrides);
   }
 
   #fetchChunkAudio(source, chunk, signal, timeout, verifyMp3) {
@@ -1526,19 +1612,24 @@ export class TtsController {
     this.nextTrackStartIndex = -1;
   }
 
-  #clearAllCaches() {
+  #clearAllCaches(keepBackup = false) {
     this.#discardPrimaryTrack();
-    if (this.speechSession) {
-      clearTimeout(this.speechSession.probeTimer);
-      this.speechSession.controller.abort();
+    const previous = this.speechSession;
+    if (previous) {
+      clearTimeout(previous.probeTimer);
+      previous.controller.abort();
     }
     const primary = speechSource(this.settings, false);
-    let backup = null;
-    try { backup = configuredBackup(this.settings, primary); } catch { /* 在试听时显示具体配置错误 */ }
+    const stayOnBackup = keepBackup && previous?.mode === 'backup' && Boolean(previous.backup);
+    let backup = stayOnBackup ? previous.backup : null;
+    if (!backup) {
+      try { backup = configuredBackup(this.settings, primary); } catch { /* 在试听时显示具体配置错误 */ }
+    }
     this.speechSession = {
-      primary, backup, controller: new AbortController(), mode: 'primary', revision: 0,
-      useSiteBackup: !this.settings.backupApiUrl?.trim(), backupLookup: null,
-      probeTimer: null, probing: false, successes: 0, failures: 0, recovery: null, waiting: false, backupPlayed: false,
+      primary, backup, controller: new AbortController(), mode: stayOnBackup ? 'backup' : 'primary', revision: 0,
+      useSiteBackup: !backup && !this.settings.backupApiUrl?.trim(), backupLookup: null,
+      probeTimer: null, probing: false, successes: stayOnBackup ? previous.successes : 0, failures: stayOnBackup ? previous.failures : 0,
+      recovery: null, waiting: false, backupPlayed: stayOnBackup && previous.backupPlayed,
     };
     this.prefetchQueue = [];
     this.rawCache.clear();
@@ -1616,8 +1707,8 @@ export class TtsController {
         artist: this.bookTitle || '苹果小说',
         album: '苹果小说',
         artwork: [
-          { src: new URL('./icon-192.png?v=1.0.6', location.href).href, sizes: '192x192', type: 'image/png' },
-          { src: new URL('./icon-512.png?v=1.0.6', location.href).href, sizes: '512x512', type: 'image/png' },
+          { src: new URL('./icon-192.png?v=1.0.7', location.href).href, sizes: '192x192', type: 'image/png' },
+          { src: new URL('./icon-512.png?v=1.0.7', location.href).href, sizes: '512x512', type: 'image/png' },
         ],
       });
       navigator.mediaSession.playbackState = this.playing ? 'playing' : 'paused';

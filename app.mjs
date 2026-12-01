@@ -1,21 +1,22 @@
-import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.6';
+import { DEFAULT_SETTINGS, SAMPLE, decodeTxt, indexText, sectionAt, progressAt, isLowSurrogate } from './reader-core.mjs?v=1.0.7';
 import {
   listBooks, listTextIds, readText, saveBook, addBook, putBook, deleteBook,
   saveMetaMirror, requestPersistentStorage, readDownloadRows, saveDownloadRows, clearDownloadRows, publishDownloadedBook,
-} from './storage.mjs?v=1.0.6';
+} from './storage.mjs?v=1.0.7';
 import {
-  TtsController, EDGE_VOICES, SLEEP_OPTIONS,
+  TtsController, EDGE_VOICES, SLEEP_OPTIONS, MULTI_ROLE_ID, getActiveVoice,
   testTtsEndpoint, resolveApiEndpoint, loadLastListened, saveLastListened,
-} from './tts.mjs?v=1.0.6';
+  loadRoleVoiceOverrides, clearRoleVoiceOverrides,
+} from './tts.mjs?v=1.0.7';
 import {
   generateSyncKey, validateSyncKey, loadSyncKey, saveSyncKey, loadLastSyncTime,
   markLocalDeleted, clearLocalDeleted, checkCloudStatus, pushBookMeta,
   uploadBookFull, recoverBookFromCloud, syncAllBooks, scheduleMetaSync, flushMetaSync,
   exportLibraryBackup, importLibraryBackup,
-} from './sync.mjs?v=1.0.6';
-import { setupDownload, openUpdateForBook, isDownloadBusy } from './download.mjs?v=1.0.6';
+} from './sync.mjs?v=1.0.7';
+import { setupDownload, openUpdateForBook, isDownloadBusy } from './download.mjs?v=1.0.7';
 
-const APP_VERSION = '1.0.6';
+const APP_VERSION = '1.0.7';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');
@@ -319,6 +320,7 @@ function bookActions(book) {
           await deleteBook(book.id);
           markLocalDeleted(book.id);
           if (tts.active && tts.bookId === book.id) tts.stop();
+          clearRoleVoiceOverrides(book.id);
           books = books.filter(item => item.id !== book.id);
           saveMetaMirror(books);
           if (loadLastListened()?.bookId === book.id) saveLastListened(null);
@@ -1612,6 +1614,90 @@ function openSleepDialog() {
   openDialog('定时与续听', wrap, ...extra);
 }
 
+function openRoleVoiceSettings() {
+  const book = findListeningBook();
+  if (!tts.active || !book) return;
+  const { nearby, chapter } = tts.getRoleVoiceCandidates();
+  let overrides = loadRoleVoiceOverrides(book.id);
+  const panel = element('div', null, 'role-voice-panel');
+  const status = element('p', null, 'role-voice-status');
+  status.setAttribute('role', 'status');
+  const recent = element('section', null, 'role-voice-recent');
+  const chapterDetails = element('details', null, 'role-voice-details');
+  const savedDetails = element('details', null, 'role-voice-details');
+  const savedSummary = element('summary', '已纠正的角色');
+  const savedList = element('div', null, 'role-voice-list');
+
+  const makeRow = name => {
+    const row = element('label', null, 'role-voice-row');
+    const choices = element('select', null, 'encoding-select');
+    choices.dataset.roleVoice = name;
+    choices.setAttribute('aria-label', `${name}的音色`);
+    for (const [mode, label] of [['', '自动'], ['male', '男声'], ['female', '女声']]) {
+      const option = element('option', label);
+      option.value = mode;
+      choices.append(option);
+    }
+    choices.value = overrides.get(name) || '';
+    choices.onchange = () => {
+      try {
+        const wasSaved = overrides.has(name);
+        const focusInSaved = savedList.contains(choices);
+        overrides = tts.setRoleVoiceOverride(book.id, name, choices.value);
+        for (const control of panel.querySelectorAll('[data-role-voice]')) {
+          if (control.dataset.roleVoice === name) control.value = overrides.get(name) || '';
+        }
+        if (wasSaved !== overrides.has(name)) renderSaved();
+        if (focusInSaved && !overrides.has(name)) {
+          const alternate = Array.from(panel.querySelectorAll('select[data-role-voice]'))
+            .find(control => control.dataset.roleVoice === name && control.getClientRects().length);
+          (alternate || (savedDetails.hidden ? back : savedSummary)).focus();
+        }
+        status.textContent = overrides.has(name) ? `已为${name}设置音色` : `${name}已恢复自动分声`;
+      } catch {
+        choices.value = overrides.get(name) || '';
+        status.textContent = '音色纠正未保存，请检查本机存储。';
+      }
+    };
+    row.append(element('span', name), choices);
+    return row;
+  };
+  const renderSaved = () => {
+    savedDetails.hidden = overrides.size === 0;
+    savedSummary.textContent = `已纠正的角色（${overrides.size}）`;
+    savedList.replaceChildren(...Array.from(overrides.keys(), makeRow));
+  };
+
+  recent.append(element('h3', '当前段及上一段'));
+  if (nearby.length) recent.append(...nearby.map(makeRow));
+  else recent.append(element('p', '这两段没有识别出姓名。可以展开下方查找本章角色。', 'tts-hint'));
+
+  const search = element('input', null, 'search-input');
+  Object.assign(search, { type: 'search', placeholder: '输入角色姓名', autocomplete: 'off' });
+  search.setAttribute('aria-label', '搜索本章角色');
+  const chapterList = element('div', null, 'role-voice-list');
+  const renderChapter = () => {
+    const query = search.value.trim();
+    const matches = chapter.filter(name => name.includes(query));
+    chapterList.replaceChildren(...matches.slice(0, 12).map(makeRow));
+    if (!matches.length) chapterList.append(element('p', '没有匹配到已识别的姓名。', 'tts-hint'));
+    if (matches.length > 12) chapterList.append(element('p', `共有 ${matches.length} 位。输入姓名可缩小范围。`, 'tts-hint'));
+  };
+  search.oninput = renderChapter;
+  chapterDetails.append(element('summary', `查找本章角色（${chapter.length}）`), search, chapterList);
+  savedDetails.append(savedSummary, savedList);
+  const back = button('返回音色设置', openTtsSettings, 'secondary');
+  panel.append(
+    element('p', `《${book.title}》 · 只保存在当前设备`, 'tts-hint'),
+    status, recent, chapterDetails, savedDetails,
+    element('p', '播放中修改后会从当前段重播。改回「自动」可撤销。', 'tts-hint'),
+    back,
+  );
+  renderChapter();
+  renderSaved();
+  openDialog('纠正角色音色', panel);
+}
+
 function openTtsSettings() {
   const cfg = tts.settings;
 
@@ -1638,11 +1724,16 @@ function openTtsSettings() {
 
   // 番茄风格 2 列音色卡片
   const voiceRow = element('div', null, 'settings-row');
+  const roleVoiceEntry = button('纠正角色音色', openRoleVoiceSettings, 'secondary role-voice-entry');
+  const updateRoleVoiceEntry = () => {
+    roleVoiceEntry.hidden = !tts.active || getActiveVoice(tts.settings) !== MULTI_ROLE_ID;
+  };
   const voiceGrid = element('div', null, 'voice-grid');
   for (const v of EDGE_VOICES) {
     const card = button(null, () => {
       tts.updateSettings({ voice: v.id, customVoice: '' });
       for (const entry of voiceGrid.children) entry.setAttribute('aria-pressed', String(entry === card));
+      updateRoleVoiceEntry();
       toast(`已切换音色：${v.name}`);
     }, 'voice-card');
     card.setAttribute('aria-pressed', String(!cfg.customVoice && cfg.voice === v.id));
@@ -1650,7 +1741,8 @@ function openTtsSettings() {
     card.append(element('strong', v.name), element('small', v.desc));
     voiceGrid.append(card);
   }
-  voiceRow.append(element('p', '音色设置'), voiceGrid);
+  updateRoleVoiceEntry();
+  voiceRow.append(element('p', '音色设置'), roleVoiceEntry, voiceGrid);
 
   // 语速调节
   const rateRow = element('div', null, 'settings-row');
@@ -1676,7 +1768,10 @@ function openTtsSettings() {
   customVoiceInput.type = 'text';
   customVoiceInput.placeholder = '可选：自定义音色 ID（留空用上方卡片）';
   customVoiceInput.value = cfg.customVoice || '';
-  customVoiceInput.onchange = () => tts.updateSettings({ customVoice: customVoiceInput.value.trim() });
+  customVoiceInput.onchange = () => {
+    tts.updateSettings({ customVoice: customVoiceInput.value.trim() });
+    updateRoleVoiceEntry();
+  };
 
   const urlInput = element('input', null, 'tts-url-input');
   urlInput.type = 'url';

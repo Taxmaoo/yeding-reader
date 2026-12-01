@@ -1257,6 +1257,18 @@ body[data-theme="night"] .voice-card[aria-pressed="true"] {
 .voice-card[aria-pressed="true"] strong { color: #d94c1f; }
 body[data-theme="night"] .voice-card[aria-pressed="true"] strong { color: var(--accent); }
 .voice-card[aria-pressed="true"] .voice-badge { background: #fa6432; color: #fff; }
+.role-voice-entry { width: 100%; margin-bottom: 6px; }
+.role-voice-panel { display: grid; gap: 12px; padding-bottom: 12px; }
+.role-voice-panel h3 { margin: 0 0 4px; font-size: 14px; }
+.role-voice-panel .tts-hint { margin: 0; overflow-wrap: anywhere; }
+.role-voice-panel .role-voice-status { margin: 0; color: var(--accent); }
+.role-voice-status:empty { display: none; }
+.role-voice-details, .role-voice-recent { padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; }
+.role-voice-details > summary { min-height: 38px; padding-block: 8px; cursor: pointer; font-size: 14px; font-weight: 600; }
+.role-voice-details > .search-input { width: 100%; min-height: 42px; margin-bottom: 4px; font-size: 16px; }
+.role-voice-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; font-size: 14px; }
+.role-voice-row + .role-voice-row { border-top: 1px solid var(--line); }
+.role-voice-row > .encoding-select { flex: 0 0 auto; width: auto; min-height: 36px; font-size: 16px; }
 .tts-advanced {
   margin-top: 10px;
   padding-top: 8px;
